@@ -3,7 +3,7 @@ module github.com/sri-shubham/crumbs/sdk
 go 1.25.0
 
 require (
-	github.com/sri-shubham/crumbs v0.0.0
+	github.com/sri-shubham/crumbs v0.0.0-20261129063708-4e7632d032f7
 	go.opentelemetry.io/contrib/bridges/otelslog v0.20.1
 	go.opentelemetry.io/otel v1.46.0
 	go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc v0.22.0
@@ -35,5 +35,3 @@ require (
 	google.golang.org/grpc v1.83.1 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
-
-replace github.com/sri-shubham/crumbs => ../
