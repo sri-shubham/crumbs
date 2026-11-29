@@ -144,6 +144,10 @@ func Init(ctx context.Context, opts ...Option) (func(context.Context) error, err
 	}, nil
 }
 
+// newSDKResource builds the process resource. Tests replace it to exercise
+// creation failures that the real detectors do not produce.
+var newSDKResource = resource.New
+
 func newResource(ctx context.Context, service string) (*resource.Resource, error) {
 	options := []resource.Option{
 		resource.WithFromEnv(),
@@ -153,7 +157,7 @@ func newResource(ctx context.Context, service string) (*resource.Resource, error
 	if service != "" {
 		options = append(options, resource.WithAttributes(attribute.String("service.name", service)))
 	}
-	res, err := resource.New(ctx, options...)
+	res, err := newSDKResource(ctx, options...)
 	if res == nil {
 		if err == nil {
 			err = errors.New("empty resource")

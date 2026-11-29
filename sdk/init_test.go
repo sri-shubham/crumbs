@@ -3,6 +3,7 @@ package sdk
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"sync/atomic"
 	"testing"
@@ -10,8 +11,10 @@ import (
 
 	"github.com/sri-shubham/crumbs"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -230,6 +233,102 @@ func shutdownWithTimeout(t *testing.T, shutdown func(context.Context) error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_ = shutdown(ctx)
+}
+
+func TestInitNilContextAndDefaultBridge(t *testing.T) {
+	restoreTelemetry(t)
+	shutdown, err := Init(nil, Service("order-service")) //nolint:staticcheck // nil context is part of the Init contract
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shutdown(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	previous := slog.Default()
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	shutdown, err = Init(ctx, Endpoint("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdownWithTimeout(t, shutdown)
+
+	crumbs.Info(context.Background(), "forwarded", "order_id", "o1")
+	crumbs.Logger().With("service", "orders").Info("with-attr")
+	crumbs.Logger().WithGroup("app").Info("with-group", "status", "ok")
+	if !bytes.Contains(buf.Bytes(), []byte(`"msg":"forwarded"`)) || !bytes.Contains(buf.Bytes(), []byte(`"order_id":"o1"`)) {
+		t.Fatalf("default log = %s", buf.String())
+	}
+	if !bytes.Contains(buf.Bytes(), []byte(`"service":"orders"`)) || !bytes.Contains(buf.Bytes(), []byte(`"app"`)) {
+		t.Fatalf("derived log = %s", buf.String())
+	}
+
+	done, stop := context.WithCancel(context.Background())
+	stop()
+	if err := shutdown(done); err == nil {
+		t.Fatal("shutdown of a cancelled context returned nil")
+	}
+}
+
+func TestInitUsesEnvironmentEndpoint(t *testing.T) {
+	restoreTelemetry(t)
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "127.0.0.1:1")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	shutdown, err := Init(ctx, Service("order-service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shutdownWithTimeout(t, shutdown)
+}
+
+func TestInitExporterStartFailure(t *testing.T) {
+	restoreTelemetry(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := Init(ctx, Endpoint("%")); err == nil {
+		t.Fatal("trace exporter accepted an invalid endpoint")
+	}
+
+	if _, err := Init(ctx, Endpoint("%"), WithTracerProvider(sdktrace.NewTracerProvider())); err == nil {
+		t.Fatal("metric exporter accepted an invalid endpoint")
+	}
+	if _, err := Init(ctx, Endpoint("%"), WithTracerProvider(sdktrace.NewTracerProvider()), WithMeterProvider(sdkmetric.NewMeterProvider())); err == nil {
+		t.Fatal("log exporter accepted an invalid endpoint")
+	}
+}
+
+func TestInitResourceFailure(t *testing.T) {
+	restoreTelemetry(t)
+	original := newSDKResource
+	t.Cleanup(func() { newSDKResource = original })
+
+	newSDKResource = func(context.Context, ...resource.Option) (*resource.Resource, error) {
+		return nil, errors.New("detect")
+	}
+	if _, err := Init(context.Background(), Service("order-service")); err == nil {
+		t.Fatal("nil resource was accepted")
+	}
+
+	newSDKResource = func(context.Context, ...resource.Option) (*resource.Resource, error) {
+		return nil, nil
+	}
+	if _, err := Init(context.Background(), Service("order-service")); err == nil {
+		t.Fatal("empty resource was accepted")
+	}
+
+	newSDKResource = func(context.Context, ...resource.Option) (*resource.Resource, error) {
+		return resource.NewSchemaless(attribute.String("service.name", "order-service")), errors.New("unexpected")
+	}
+	if _, err := Init(context.Background(), Service("order-service")); err == nil {
+		t.Fatal("unexpected resource error was accepted")
+	}
 }
 
 func TestEndpointAndServiceOptions(t *testing.T) {
