@@ -1,2 +1,39 @@
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test & coverage output
+*.test
+*.out
 coverage.out
 coverage.html
+
+# Fuzz corpus (generated; commit only curated seeds under testdata/)
+testdata/fuzz/
+
+# Go workspace files
+go.work
+go.work.sum
+
+# Build & module caches sometimes copied in
+vendor/
+bin/
+
+# Editor / IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Local scratch
+*.tmp
+*.bak
+.golangci.yml.tmp

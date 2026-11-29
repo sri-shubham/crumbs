@@ -87,7 +87,10 @@ jobs:
       uses: actions/checkout@v4
 
     - name: Generate coverage report
-      run: go test -race -coverprofile=coverage.out -covermode=atomic ./...
+      # Examples are demo programs with no tests and would dilute the coverage number.
+      run: |
+        PKGS=$(go list ./... | grep -v '/examples')
+        go test -race -covermode=atomic -coverprofile=coverage.out $PKGS
 
     - name: Upload coverage to Coveralls
       uses: coverallsapp/github-action@v2
