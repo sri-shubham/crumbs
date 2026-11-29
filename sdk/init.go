@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/sri-shubham/crumbs"
@@ -31,9 +32,20 @@ import (
 // providers. A provider supplied with WithMeterProvider or WithTracerProvider
 // is used instead, is not installed as a global, and is not shut down.
 //
-// When no exporter is configured, metrics and traces are left untouched and
-// logging still works. Calling the returned function is always safe, including
-// more than once. A nil context is treated as context.Background.
+// When no exporter is configured, metrics and traces are left untouched.
+// Init changes the Crumbs logger only when WithLogger is passed. An exporter
+// adds an OpenTelemetry slog bridge in front of the logger the application
+// already configured, or in front of slog.Default when none was configured.
+// The process-wide slog default is not replaced.
+//
+// Exporters created here speak OTLP/gRPC only. OTEL_EXPORTER_OTLP_PROTOCOL and
+// the signal-specific OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_PROTOCOL
+// variables are rejected when they select another protocol for an exporter
+// this call creates. A signal-specific value wins over the global one.
+// Protocols for providers passed in by the caller are not inspected.
+//
+// Calling the returned function is always safe, including more than once.
+// A nil context is treated as context.Background.
 func Init(ctx context.Context, opts ...Option) (func(context.Context) error, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -70,6 +82,9 @@ func Init(ctx context.Context, opts ...Option) (func(context.Context) error, err
 	var ownedLogger *sdklog.LoggerProvider
 
 	if exportConfigured(cfg.endpoint) {
+		if err := validateOTLPProtocols(cfg); err != nil {
+			return nil, err
+		}
 		if cfg.tracer == nil {
 			provider, err := newTracerProvider(ctx, res, cfg.endpoint)
 			if err != nil {
@@ -107,7 +122,7 @@ func Init(ctx context.Context, opts ...Option) (func(context.Context) error, err
 		crumbs.SetMeterProvider(cfg.meter)
 	}
 
-	crumbs.SetLogger(newLogger(cfg.logger, ownedLogger))
+	installLogger(cfg.logger, ownedLogger)
 
 	if ownedTracer != nil || ownedMeter != nil || ownedLogger != nil {
 		otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
@@ -149,6 +164,34 @@ func newResource(ctx context.Context, service string) (*resource.Resource, error
 		return nil, fmt.Errorf("crumbs: build resource: %w", err)
 	}
 	return res, nil
+}
+
+func validateOTLPProtocols(cfg config) error {
+	signals := []struct {
+		name  string
+		owned bool
+	}{
+		{name: "TRACES", owned: cfg.tracer == nil},
+		{name: "METRICS", owned: cfg.meter == nil},
+		{name: "LOGS", owned: true},
+	}
+	for _, signal := range signals {
+		if !signal.owned {
+			continue
+		}
+		proto := otlpProtocol(signal.name)
+		if proto != "" && proto != "grpc" {
+			return fmt.Errorf("crumbs: OTLP %s protocol %q is not supported; sdk exports OTLP/gRPC only", strings.ToLower(signal.name), proto)
+		}
+	}
+	return nil
+}
+
+func otlpProtocol(signal string) string {
+	if specific := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_" + signal + "_PROTOCOL")); specific != "" {
+		return strings.ToLower(specific)
+	}
+	return strings.ToLower(strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL")))
 }
 
 func exportConfigured(endpoint string) bool {
@@ -213,13 +256,50 @@ func newLoggerProvider(ctx context.Context, res *resource.Resource, endpoint str
 	), nil
 }
 
-func newLogger(base *slog.Logger, provider *sdklog.LoggerProvider) *slog.Logger {
-	if base == nil {
-		base = slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	}
+func installLogger(explicit *slog.Logger, provider *sdklog.LoggerProvider) {
 	if provider == nil {
-		return base
+		if explicit != nil {
+			crumbs.SetLogger(explicit)
+		}
+		return
 	}
+	handler := loggerHandler(explicit)
 	bridge := otelslog.NewHandler("github.com/sri-shubham/crumbs", otelslog.WithLoggerProvider(provider))
-	return slog.New(fanout{handlers: []slog.Handler{base.Handler(), bridge}})
+	crumbs.SetLogger(slog.New(bridged{
+		fanout: fanout{handlers: []slog.Handler{handler, bridge}},
+		base:   handler,
+	}))
+}
+
+func loggerHandler(explicit *slog.Logger) slog.Handler {
+	if explicit != nil {
+		return explicit.Handler()
+	}
+	current := crumbs.Logger()
+	if current == nil {
+		return dynamicDefault{}
+	}
+	if existing, ok := current.Handler().(bridged); ok {
+		return existing.base
+	}
+	return current.Handler()
+}
+
+// dynamicDefault forwards each record to the process default at call time.
+type dynamicDefault struct{}
+
+func (dynamicDefault) Enabled(ctx context.Context, level slog.Level) bool {
+	return slog.Default().Enabled(ctx, level)
+}
+
+func (dynamicDefault) Handle(ctx context.Context, record slog.Record) error {
+	return slog.Default().Handler().Handle(ctx, record)
+}
+
+func (dynamicDefault) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return slog.Default().Handler().WithAttrs(attrs)
+}
+
+func (dynamicDefault) WithGroup(name string) slog.Handler {
+	return slog.Default().Handler().WithGroup(name)
 }

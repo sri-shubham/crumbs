@@ -1,6 +1,7 @@
 package crumbs_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -111,5 +112,70 @@ func TestTraceIDsDoNotAppearWithoutSpan(t *testing.T) {
 	}
 	if trace.SpanContextFromContext(context.Background()).IsValid() {
 		t.Fatal("background context has a span")
+	}
+}
+
+func TestInfoFollowsSlogSetDefault(t *testing.T) {
+	previous := slog.Default()
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		crumbs.SetLogger(nil)
+	})
+	crumbs.SetLogger(nil)
+
+	var first bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&first, nil)))
+	ctx := crumbs.With(context.Background(), "order_id", "o1")
+	crumbs.Info(ctx, "hello", "k", "v")
+
+	var second bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&second, nil)))
+	crumbs.Info(ctx, "again", "k", "v")
+
+	logs := decodeLogs(t, &first)
+	if len(logs) != 1 || logs[0]["msg"] != "hello" || logs[0]["order_id"] != "o1" || logs[0]["k"] != "v" {
+		t.Fatalf("attributes were not logged as structured fields: %s", first.String())
+	}
+	if bytes.Contains(first.Bytes(), []byte("order_id=o1")) {
+		t.Fatalf("attributes were flattened into the message: %s", first.String())
+	}
+	again := decodeLogs(t, &second)
+	if len(again) != 1 || again[0]["msg"] != "again" || again[0]["order_id"] != "o1" {
+		t.Fatalf("second default = %s", second.String())
+	}
+	if bytes.Contains(first.Bytes(), []byte(`"msg":"again"`)) {
+		t.Fatal("later default did not replace the first logger")
+	}
+}
+
+func TestExplicitLoggerOutranksDefault(t *testing.T) {
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	var explicit bytes.Buffer
+	installLogger(t, slog.New(slog.NewJSONHandler(&explicit, nil)))
+	var fallback bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&fallback, nil)))
+
+	crumbs.SetMeterProvider(nil)
+	crumbs.SetTracerProvider(nil)
+	if crumbs.Logger() == nil {
+		t.Fatal("provider updates cleared the explicit logger")
+	}
+	crumbs.Info(context.Background(), "kept", "order_id", "o1")
+	if !bytes.Contains(explicit.Bytes(), []byte(`"msg":"kept"`)) || !bytes.Contains(explicit.Bytes(), []byte(`"order_id":"o1"`)) {
+		t.Fatalf("explicit = %s", explicit.String())
+	}
+	if fallback.Len() != 0 {
+		t.Fatalf("default logger received the record: %s", fallback.String())
+	}
+
+	crumbs.SetLogger(nil)
+	crumbs.Info(context.Background(), "reset", "order_id", "o1")
+	reset := decodeLogs(t, &fallback)
+	if len(reset) != 1 || reset[0]["msg"] != "reset" || reset[0]["order_id"] != "o1" {
+		t.Fatalf("reset = %s", fallback.String())
+	}
+	if bytes.Contains(explicit.Bytes(), []byte(`"msg":"reset"`)) {
+		t.Fatal("reset logger still wrote to the explicit handler")
 	}
 }

@@ -96,6 +96,142 @@ func TestInitEndpointShutdown(t *testing.T) {
 	}
 }
 
+func TestInitPreservesApplicationLogger(t *testing.T) {
+	restoreTelemetry(t)
+	var kept bytes.Buffer
+	app := slog.New(slog.NewJSONHandler(&kept, nil)).With("service", "orders")
+	crumbs.SetLogger(app)
+	before := slog.Default()
+
+	shutdown, err := Init(context.Background(), Service("order-service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = shutdown(context.Background()) })
+	if slog.Default() != before {
+		t.Fatal("Init replaced slog.Default")
+	}
+	if crumbs.Logger() != app {
+		t.Fatal("Init replaced the application logger")
+	}
+	crumbs.Info(context.Background(), "hello")
+	if !bytes.Contains(kept.Bytes(), []byte(`"msg":"hello"`)) || !bytes.Contains(kept.Bytes(), []byte(`"service":"orders"`)) {
+		t.Fatalf("log = %s", kept.String())
+	}
+	if err := shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var explicit bytes.Buffer
+	chosen := slog.New(slog.NewJSONHandler(&explicit, nil))
+	shutdown, err = Init(context.Background(), WithLogger(chosen))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crumbs.Info(context.Background(), "chosen")
+	if !bytes.Contains(explicit.Bytes(), []byte(`"msg":"chosen"`)) || bytes.Contains(kept.Bytes(), []byte("chosen")) {
+		t.Fatalf("explicit = %s kept = %s", explicit.String(), kept.String())
+	}
+}
+
+func TestInitBridgesExistingLoggerOnce(t *testing.T) {
+	restoreTelemetry(t)
+	var buf bytes.Buffer
+	app := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelError})).With("service", "orders")
+	crumbs.SetLogger(app)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	shutdown, err := Init(ctx, Endpoint("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdownWithTimeout(t, shutdown)
+
+	crumbs.Info(context.Background(), "hidden")
+	if buf.Len() != 0 {
+		t.Fatalf("info passed the error-level logger: %s", buf.String())
+	}
+	crumbs.Error(context.Background(), "visible")
+	first := append([]byte(nil), buf.Bytes()...)
+	if !bytes.Contains(first, []byte(`"msg":"visible"`)) || !bytes.Contains(first, []byte(`"service":"orders"`)) {
+		t.Fatalf("log = %s", first)
+	}
+	if _, ok := crumbs.Logger().Handler().(bridged); !ok {
+		t.Fatalf("handler = %T", crumbs.Logger().Handler())
+	}
+
+	shutdown, err = Init(ctx, Endpoint("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdownWithTimeout(t, shutdown)
+	crumbs.Error(context.Background(), "again")
+	lines := bytes.Count(buf.Bytes(), []byte("\n"))
+	if lines != 2 {
+		t.Fatalf("lines = %d, log = %s", lines, buf.String())
+	}
+	if _, ok := crumbs.Logger().Handler().(bridged); !ok {
+		t.Fatal("second Init dropped the bridge")
+	}
+}
+
+func TestInitUsesExplicitLoggerWithBridge(t *testing.T) {
+	restoreTelemetry(t)
+	var buf bytes.Buffer
+	explicit := slog.New(slog.NewJSONHandler(&buf, nil)).WithGroup("app")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	shutdown, err := Init(ctx, Endpoint("127.0.0.1:1"), WithLogger(explicit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdownWithTimeout(t, shutdown)
+	crumbs.Info(context.Background(), "grouped", "status", "ok")
+	if !bytes.Contains(buf.Bytes(), []byte(`"msg":"grouped"`)) || !bytes.Contains(buf.Bytes(), []byte(`"app"`)) {
+		t.Fatalf("log = %s", buf.String())
+	}
+}
+
+func TestOTLPProtocolConfiguration(t *testing.T) {
+	restoreTelemetry(t)
+	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+	if _, err := Init(context.Background(), Service("order-service")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Init(context.Background(), Endpoint("127.0.0.1:1")); err == nil {
+		t.Fatal("http/protobuf was accepted")
+	}
+
+	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/json")
+	if _, err := Init(context.Background(), Endpoint("127.0.0.1:1")); err == nil {
+		t.Fatal("signal protocol did not override grpc")
+	}
+
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/protobuf")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "grpc")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	shutdown, err := Init(ctx,
+		Endpoint("127.0.0.1:1"),
+		WithTracerProvider(sdktrace.NewTracerProvider()),
+		WithMeterProvider(sdkmetric.NewMeterProvider()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shutdownWithTimeout(t, shutdown)
+}
+
+func shutdownWithTimeout(t *testing.T, shutdown func(context.Context) error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = shutdown(ctx)
+}
+
 func TestEndpointAndServiceOptions(t *testing.T) {
 	cfg := config{}
 	Service("  order-service ").apply(&cfg)
@@ -132,6 +268,10 @@ func restoreTelemetry(t *testing.T) {
 		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
 		"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
 		"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+		"OTEL_EXPORTER_OTLP_PROTOCOL",
+		"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+		"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+		"OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
 	} {
 		t.Setenv(key, "")
 	}

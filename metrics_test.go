@@ -3,9 +3,11 @@ package crumbs_test
 import (
 	"bytes"
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/sri-shubham/crumbs"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -98,6 +100,64 @@ func TestMetricExemplarUsesSpan(t *testing.T) {
 	if !bytes.Equal(exemplars[0].TraceID, traceID[:]) {
 		t.Fatalf("trace id = %x, want %x", exemplars[0].TraceID, traceID)
 	}
+}
+
+func TestConcurrentMetricRecordingAndProviderSwap(t *testing.T) {
+	first := setupMeter(t)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 50; n++ {
+				crumbs.Count(ctx, "orders.created", 1, "status", "success")
+				crumbs.Gauge(ctx, "orders.created", 1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	secondReader := sdkmetric.NewManualReader()
+	second := sdkmetric.NewMeterProvider(sdkmetric.WithReader(secondReader))
+	crumbs.SetMeterProvider(second)
+	t.Cleanup(func() { _ = second.Shutdown(context.Background()) })
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 25; n++ {
+				crumbs.Count(ctx, "orders.created", 1, "status", "success")
+			}
+		}()
+	}
+	wg.Wait()
+
+	before := metricByName(t, collectMetrics(t, first), "orders.created").Data.(metricdata.Sum[int64])
+	if before.DataPoints[0].Value != 400 {
+		t.Fatalf("first provider = %+v", before.DataPoints)
+	}
+	after := metricByName(t, collectMetrics(t, secondReader), "orders.created").Data.(metricdata.Sum[int64])
+	if after.DataPoints[0].Value != 200 {
+		t.Fatalf("second provider = %+v", after.DataPoints)
+	}
+}
+
+func TestUncomparableMeterProviderDoesNotPanic(t *testing.T) {
+	provider := struct {
+		*sdkmetric.MeterProvider
+		labels []string
+	}{
+		MeterProvider: sdkmetric.NewMeterProvider(),
+		labels:        []string{"a"},
+	}
+	crumbs.SetMeterProvider(provider)
+	t.Cleanup(func() {
+		crumbs.SetMeterProvider(nil)
+		_ = provider.Shutdown(context.Background())
+	})
+	crumbs.Count(context.Background(), "orders.created", 1)
+	crumbs.Count(context.Background(), "orders.created", 1)
 }
 
 func TestMetricsBeforeSetupDoNotPanic(t *testing.T) {

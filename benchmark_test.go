@@ -76,6 +76,19 @@ func BenchmarkCount(b *testing.B) {
 	}
 }
 
+func BenchmarkCountParallel(b *testing.B) {
+	crumbs.SetMeterProvider(nil)
+	ctx := context.Background()
+	crumbs.Count(ctx, "orders.created", 1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			crumbs.Count(ctx, "orders.created", 1)
+		}
+	})
+}
+
 func BenchmarkRun(b *testing.B) {
 	reader := sdkmetric.NewManualReader()
 	meter := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))

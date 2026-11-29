@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
 
 	"github.com/sri-shubham/crumbs"
@@ -92,6 +93,39 @@ func TestBreadcrumbsStopOnCycles(t *testing.T) {
 		t.Fatal("non-crumbs cycle produced breadcrumbs")
 	}
 }
+
+func TestBreadcrumbsUnhashableError(t *testing.T) {
+	buf := logBuffer(t, slog.LevelInfo)
+	ctx := context.Background()
+	sliceErr := holder{v: []int{1, 2}}
+	mapErr := holder{v: map[string]int{"a": 1}}
+	wrapped := crumbs.Wrap(ctx, sliceErr, "saving", "table", "orders")
+	joined := errors.Join(wrapped, mapErr)
+
+	bcs := crumbs.Breadcrumbs(joined)
+	if len(bcs) != 1 || bcs[0].Message != "saving" {
+		t.Fatalf("breadcrumbs = %+v", bcs)
+	}
+	crumbs.Report(ctx, joined)
+	logs := decodeLogs(t, buf)
+	if len(logs) != 1 {
+		t.Fatalf("logs = %v", logs)
+	}
+
+	cycle := ifaceCycle{v: []int{1}}
+	if n := len(crumbs.Breadcrumbs(cycle)); n != 0 {
+		t.Fatalf("cycle breadcrumbs = %d", n)
+	}
+}
+
+type holder struct{ v any }
+
+func (holder) Error() string { return "holder" }
+
+type ifaceCycle struct{ v any }
+
+func (ifaceCycle) Error() string   { return "cycle" }
+func (e ifaceCycle) Unwrap() error { return e }
 
 type cycleError struct{}
 

@@ -57,7 +57,7 @@ func TestUnexportedAttributePaths(t *testing.T) {
 	if stringify("x") != "x" || stringify([]byte("ab")) != "ab" || stringify(1) != "1" {
 		t.Fatal("stringify mismatch")
 	}
-	if collect(nil) != nil {
+	if collect(nil) != nil { //nolint:staticcheck // nil context is part of the collect contract
 		t.Fatal("nil context produced attributes")
 	}
 	stored := context.WithValue(context.Background(), bagKey{}, &bag{
@@ -74,6 +74,9 @@ func TestUnexportedAttributePaths(t *testing.T) {
 }
 
 func TestSameProviderCases(t *testing.T) {
+	if identityOf(nil) != (providerIdentity{}) {
+		t.Fatal("nil provider identity")
+	}
 	if !sameProvider(nil, nil) || sameProvider(nil, "x") || sameProvider("x", nil) {
 		t.Fatal("nil comparison")
 	}
@@ -100,9 +103,22 @@ func TestSameProviderCases(t *testing.T) {
 		t.Fatal("channel identity")
 	}
 	type incomparable struct{ xs []int }
-	if sameProvider(incomparable{}, incomparable{}) {
+	leftInc := incomparable{xs: []int{1}}
+	rightInc := incomparable{xs: []int{1}}
+	if len(leftInc.xs) != len(rightInc.xs) || sameProvider(leftInc, rightInc) {
 		t.Fatal("incomparable values compared equal")
 	}
+	type boxed struct{ v any }
+	func() {
+		defer func() {
+			if recover() != nil {
+				t.Fatal("sameProvider panicked on an interface holding a slice")
+			}
+		}()
+		if sameProvider(boxed{v: []int{1}}, boxed{v: map[string]int{"a": 1}}) {
+			t.Fatal("uncomparable interface values compared equal")
+		}
+	}()
 }
 
 func TestErrorWalkEdges(t *testing.T) {
@@ -172,21 +188,22 @@ type loopNC struct{ xs []int }
 
 func (loopNC) Error() string { return "loop" }
 func (e loopNC) Unwrap() error {
+	_ = e.xs
 	return e
 }
 
 func TestStateAndInstrumentEdges(t *testing.T) {
-	if background(nil) == nil {
+	if background(nil) == nil { //nolint:staticcheck // nil context is part of the background contract
 		t.Fatal("nil context was not replaced")
 	}
 
 	stateMu.Lock()
 	previous := state.Load()
 	state.Store(nil)
-	if loadState().logger == nil {
+	if loaded := loadState(); loaded == nil || loaded.logger != nil {
 		state.Store(previous)
 		stateMu.Unlock()
-		t.Fatal("nil state did not fall back")
+		t.Fatal("nil state resolved to a captured logger")
 	}
 	state.Store(&runtimeState{})
 	stateMu.Unlock()
@@ -196,10 +213,14 @@ func TestStateAndInstrumentEdges(t *testing.T) {
 	Info(context.Background(), "fallback logger")
 
 	updateState(func(s *runtimeState) { s.logger = nil })
-	if loadState().logger == nil {
-		t.Fatal("nil logger was stored")
+	if loadState().logger != nil {
+		t.Fatal("nil logger was replaced with a snapshot")
 	}
-	SetLogger(slog.Default())
+	SetMeterProvider(nil)
+	if loadState().logger != nil {
+		t.Fatal("meter update captured the default logger")
+	}
+	SetLogger(nil)
 
 	reader := sdkmetric.NewManualReader()
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
@@ -219,10 +240,10 @@ func TestStateAndInstrumentEdges(t *testing.T) {
 	Gauge(ctx, "", 1)
 	Gauge(ctx, "queue.depth", math.NaN())
 	Gauge(ctx, "queue.depth", math.Inf(1))
-	Gauge(nil, "queue.depth", 1)
+	Gauge(nil, "queue.depth", 1) //nolint:staticcheck // nil context is part of the Gauge contract
 	Observe(ctx, "", 1)
 	Observe(ctx, "order.duration.custom", math.NaN())
-	Observe(nil, "order.duration.custom", 1)
+	Observe(nil, "order.duration.custom", 1) //nolint:staticcheck // nil context is part of the Observe contract
 	Observe(ctx, "not a valid name", 1)
 	Observe(ctx, "not a valid name", 1)
 }

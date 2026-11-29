@@ -23,16 +23,15 @@ jobs:
       uses: actions/checkout@v4
 
     - name: Test
-      run: go test -race ./...
-
-    - name: Vet
-      run: go vet ./...
+      run: |
+        GOWORK=off go test -race ./...
+        GOWORK=off go vet ./...
 
     - name: Test SDK module
       working-directory: sdk
       run: |
-        go test -race ./...
-        go vet ./...
+        GOWORK=off go test -race ./...
+        GOWORK=off go vet ./...
 
   benchmark:
     name: Benchmark
@@ -66,12 +65,12 @@ jobs:
     - name: Run golangci-lint
       uses: golangci/golangci-lint-action@v8
       with:
-        version: latest
+        version: v2.6.0
 
     - name: Run golangci-lint on the SDK module
       uses: golangci/golangci-lint-action@v8
       with:
-        version: latest
+        version: v2.6.0
         working-directory: sdk
 
   coverage:
@@ -88,9 +87,15 @@ jobs:
 
     - name: Generate coverage report
       # Examples are demo programs with no tests and would dilute the coverage number.
+      # The two modules are separate profiles concatenated once, so packages are not counted twice.
       run: |
-        PKGS=$(go list ./... | grep -v '/examples')
-        go test -race -covermode=atomic -coverprofile=coverage.out $PKGS
+        PKGS=$(GOWORK=off go list ./... | grep -v '/examples')
+        GOWORK=off go test -race -covermode=atomic -coverprofile=coverage.core.out $PKGS
+        (cd sdk && GOWORK=off go test -race -covermode=atomic -coverprofile=coverage.sdk.out ./...)
+        {
+          echo "mode: atomic"
+          grep -h -v '^mode:' coverage.core.out sdk/coverage.sdk.out
+        } > coverage.out
 
     - name: Upload coverage to Coveralls
       uses: coverallsapp/github-action@v2

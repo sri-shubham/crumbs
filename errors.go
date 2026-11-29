@@ -138,7 +138,10 @@ func visit(err error, seen map[error]struct{}) bool {
 	if err == nil {
 		return false
 	}
-	if !reflect.TypeOf(err).Comparable() {
+	// Type.Comparable is true for a struct whose field is an interface, even
+	// when that interface holds a slice or map. Value.Comparable follows the
+	// dynamic value, so the map insertion below cannot panic.
+	if !reflect.ValueOf(err).Comparable() {
 		return true
 	}
 	if _, ok := seen[err]; ok {

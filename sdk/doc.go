@@ -14,6 +14,12 @@
 //	}
 //	defer shutdown(ctx)
 //
-// Without an endpoint or an OTEL_EXPORTER_OTLP_* variable, Init only configures
-// logging. Metrics and traces stay no-ops, so a process can run with no collector.
+// Without an endpoint or an OTEL_EXPORTER_OTLP_* endpoint variable, Init does
+// not create providers and does not replace a logger the application already
+// set. Metrics and traces stay no-ops, so a process can run with no collector.
+//
+// Exporters owned by Init speak OTLP/gRPC only. A global or signal-specific
+// OTEL_EXPORTER_OTLP_*_PROTOCOL value other than grpc makes Init return an
+// error. The signal-specific variable wins. Protocols for providers supplied
+// by the caller are left alone.
 package sdk

@@ -38,6 +38,8 @@ func Service(name string) Option {
 // localhost:4317. For TLS, leave Endpoint unset and use the standard
 // OTEL_EXPORTER_OTLP_* environment variables instead. An explicit endpoint
 // overrides those variables.
+//
+// Only OTLP/gRPC is supported. http/protobuf and http/json are rejected.
 func Endpoint(addr string) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.endpoint = strings.TrimSpace(addr)
@@ -46,7 +48,8 @@ func Endpoint(addr string) Option {
 
 // WithLogger sets the slog logger Crumbs writes to. When telemetry is
 // exported, Init also forwards those records through the OpenTelemetry slog
-// bridge. A nil logger selects JSON on stderr.
+// bridge. Without WithLogger, Init leaves an existing Crumbs logger in place
+// and, when it creates a log exporter, forwards that logger or slog.Default.
 func WithLogger(logger *slog.Logger) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.logger = logger

@@ -22,7 +22,7 @@ func CreateOrder(ctx context.Context, order Order) error {
 }
 ```
 
-Crumbs is not a telemetry backend. Logging uses `log/slog`. Metrics and traces use the OpenTelemetry API. Nothing in the core module has to be configured before those calls are safe: logs go to `slog.Default`, and metrics and traces are no-ops until a provider exists.
+Crumbs is not a telemetry backend. Logging uses `log/slog`. Metrics and traces use the OpenTelemetry API. Nothing in the core module has to be configured before those calls are safe: each log call uses `slog.Default` unless `SetLogger` was called, and metrics and traces are no-ops until a provider exists. `slog.SetDefault` after import is picked up.
 
 ## Install
 
@@ -92,7 +92,9 @@ defer shutdown(ctx)
 
 `Endpoint` opens an insecure OTLP/gRPC connection, which is what a local collector expects. For TLS, omit `Endpoint` and set the standard `OTEL_EXPORTER_OTLP_*` variables. `Init` also reads those variables, builds a resource from the environment, and installs W3C trace-context and baggage propagation when it creates providers.
 
-`shutdown` flushes only the providers `Init` created. A provider passed with `sdk.WithMeterProvider` or `sdk.WithTracerProvider` is left alone. Without an endpoint and without exporter environment variables, `Init` only configures logging.
+The SDK exports OTLP/gRPC only. `OTEL_EXPORTER_OTLP_PROTOCOL` and `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL`, and `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` must be empty or `grpc` for every exporter `Init` creates. A signal-specific value wins over the global one. Any other protocol makes `Init` return an error. Protocols for providers passed with `WithMeterProvider` or `WithTracerProvider` are not checked.
+
+`shutdown` flushes only the providers `Init` created. A provider passed with `sdk.WithMeterProvider` or `sdk.WithTracerProvider` is left alone. Without an endpoint and without exporter environment variables, `Init` leaves the current logger unchanged unless `WithLogger` is set. When `Init` creates a log exporter and `WithLogger` is omitted, it keeps the current logger, or `slog.Default` when none was set, and also forwards records to the exporter. `Init` does not call `slog.SetDefault`.
 
 ## Errors
 
@@ -240,6 +242,10 @@ func createOrder(w http.ResponseWriter, r *http.Request) {
 
 The full program is `examples/http/main.go`.
 
+## Migration
+
+This module replaces the previous public API. There is no compatibility layer. The old names and the replacements are listed in [CHANGELOG.md](CHANGELOG.md).
+
 ## Trade-offs
 
 - One context bag, four signals. Crumbs does not define its own logger, meter, or tracer interfaces.
@@ -278,4 +284,4 @@ go vet ./...
 go test -bench=. -benchmem ./...
 ```
 
-Run the same commands in `sdk` for the exporter module.
+Run the same commands in `sdk` for the exporter module. A `go.work` file ties the two modules together locally. `GOWORK=off go test ./...` in each module checks that the published requirements resolve on their own.

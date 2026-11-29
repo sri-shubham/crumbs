@@ -62,7 +62,7 @@ func TestPublicEdgeCases(t *testing.T) {
 func TestMetricValueTypesAndEmptySeries(t *testing.T) {
 	reader := setupMeter(t)
 	ctx := context.Background()
-	crumbs.Count(nil, "orders.created", 1)
+	crumbs.Count(nil, "orders.created", 1) //nolint:staticcheck // nil context is part of the Count contract
 	crumbs.Count(ctx, "not a valid name", 1)
 	crumbs.Count(ctx, "not a valid name", 1)
 	crumbs.Gauge(ctx, "queue.depth", 1)

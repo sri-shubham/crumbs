@@ -14,10 +14,6 @@ coverage.html
 # Fuzz corpus (generated; commit only curated seeds under testdata/)
 testdata/fuzz/
 
-# Go workspace files
-go.work
-go.work.sum
-
 # Build & module caches sometimes copied in
 vendor/
 bin/

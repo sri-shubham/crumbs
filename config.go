@@ -26,14 +26,14 @@ var (
 )
 
 func init() {
-	state.Store(&runtimeState{logger: slog.Default()})
+	state.Store(&runtimeState{})
 }
 
 func loadState() *runtimeState {
 	if s := state.Load(); s != nil {
 		return s
 	}
-	return &runtimeState{logger: slog.Default()}
+	return &runtimeState{}
 }
 
 func updateState(fn func(*runtimeState)) {
@@ -41,23 +41,24 @@ func updateState(fn func(*runtimeState)) {
 	defer stateMu.Unlock()
 	next := *loadState()
 	fn(&next)
-	if next.logger == nil {
-		next.logger = slog.Default()
-	}
 	state.Store(&next)
 }
 
 // SetLogger selects the logger used by Debug, Info, Warn, Error, and Report.
-// A nil logger restores slog.Default. SetLogger does not change slog's
+// A nil logger clears that selection. Later log calls then use whatever
+// slog.Default returns at the time of the call, including a default installed
+// after this package was imported. SetLogger does not change slog's
 // process-wide default. Ordinary logging stays safe before SetLogger is called.
 func SetLogger(logger *slog.Logger) {
 	updateState(func(s *runtimeState) {
-		if logger == nil {
-			s.logger = slog.Default()
-			return
-		}
 		s.logger = logger
 	})
+}
+
+// Logger returns the logger selected by SetLogger.
+// A nil result means each log call resolves slog.Default itself.
+func Logger() *slog.Logger {
+	return loadState().logger
 }
 
 // SetMeterProvider selects the OpenTelemetry meter provider used by Count,

@@ -5,6 +5,8 @@ import (
 	"math"
 	"reflect"
 	"sync"
+	"sync/atomic"
+	"unsafe"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -32,14 +34,41 @@ type cachedInstrument struct {
 // that name and kind are ignored. The first successful definition wins.
 type absent struct{}
 
+// meterGeneration is the instrument cache for one meter provider.
+// Replacing the provider stores a new generation and drops the previous one.
+type meterGeneration struct {
+	id    providerIdentity
+	meter metric.Meter
+	mu    sync.Mutex
+	items sync.Map
+}
+
 type meterCache struct {
-	mu       sync.Mutex
-	provider any
-	meter    metric.Meter
-	items    map[string]cachedInstrument
+	mu      sync.Mutex
+	current atomic.Pointer[meterGeneration]
+}
+
+// providerIdentity is the interface header of a MeterProvider.
+// Comparing it does not reflect and does not panic on an uncomparable provider.
+type providerIdentity struct {
+	typ  uintptr
+	data uintptr
 }
 
 var instruments meterCache
+
+func identityOf(p metric.MeterProvider) providerIdentity {
+	if p == nil {
+		return providerIdentity{}
+	}
+	// The two words are the concrete type pointer and the data pointer.
+	type iface struct {
+		typ  uintptr
+		data uintptr
+	}
+	w := (*iface)(unsafe.Pointer(&p)) //nolint:gosec // interface header, compared and not dereferenced
+	return providerIdentity{typ: w.typ, data: w.data}
+}
 
 // Count adds value to an integer counter. Only label attributes are recorded:
 // labels already on ctx, plus args. Plain pairs in args are labels. Fields are
@@ -145,30 +174,54 @@ func loadHistogram(name string) (metric.Float64Histogram, bool) {
 }
 
 func (c *meterCache) load(kind instrumentKind, name string) (any, bool) {
+	provider := meterProvider()
+	id := identityOf(provider)
+	gen := c.current.Load()
+	if gen == nil || gen.id != id {
+		gen = c.rotate(provider, id)
+	}
+	if cached, ok := gen.items.Load(name); ok {
+		return instrumentFrom(cached.(cachedInstrument), kind)
+	}
+	return gen.create(kind, name)
+}
+
+func (c *meterCache) rotate(provider metric.MeterProvider, id providerIdentity) *meterGeneration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	provider := meterProvider()
-	if c.items == nil || !sameProvider(c.provider, provider) {
-		c.provider = provider
-		c.meter = provider.Meter(instrumentationName)
-		c.items = make(map[string]cachedInstrument)
+	if gen := c.current.Load(); gen != nil && gen.id == id {
+		return gen
 	}
-
-	if cached, ok := c.items[name]; ok {
-		if _, missing := cached.inst.(absent); missing || cached.kind != kind {
-			return nil, false
-		}
-		return cached.inst, true
+	next := &meterGeneration{
+		id:    id,
+		meter: provider.Meter(instrumentationName),
 	}
+	c.current.Store(next)
+	return next
+}
 
-	inst, err := createInstrument(c.meter, kind, name)
+func (g *meterGeneration) create(kind instrumentKind, name string) (any, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if cached, ok := g.items.Load(name); ok {
+		return instrumentFrom(cached.(cachedInstrument), kind)
+	}
+	inst, err := createInstrument(g.meter, kind, name)
+	stored := cachedInstrument{kind: kind, inst: inst}
 	if err != nil || inst == nil {
-		c.items[name] = cachedInstrument{kind: kind, inst: absent{}}
+		stored = cachedInstrument{kind: kind, inst: absent{}}
+		g.items.Store(name, stored)
 		return nil, false
 	}
-	c.items[name] = cachedInstrument{kind: kind, inst: inst}
+	g.items.Store(name, stored)
 	return inst, true
+}
+
+func instrumentFrom(cached cachedInstrument, kind instrumentKind) (any, bool) {
+	if _, missing := cached.inst.(absent); missing || cached.kind != kind {
+		return nil, false
+	}
+	return cached.inst, true
 }
 
 func createInstrument(meter metric.Meter, kind instrumentKind, name string) (any, error) {
@@ -213,7 +266,7 @@ func sameProvider(a, b any) bool {
 		}
 		return va.Pointer() == vb.Pointer()
 	default:
-		if !va.Type().Comparable() {
+		if !va.Comparable() || !vb.Comparable() {
 			return false
 		}
 		return a == b
