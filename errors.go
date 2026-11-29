@@ -2,282 +2,187 @@ package crumbs
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"runtime"
-	"strings"
+	"log/slog"
+	"reflect"
 )
 
-// Package level configuration settings
-var (
-	// CaptureStack controls whether stack traces are captured
-	CaptureStack = false
-
-	// StackTraceDepth controls how many frames to capture (0 for unlimited)
-	StackTraceDepth = 32
-)
-
-type crumbsKey struct{}
-
-// StackFrame represents a single frame in the stack trace
-type StackFrame struct {
-	Function string
-	File     string
-	Line     int
+// Breadcrumb is one contextual layer captured while an error was created or
+// wrapped. Message is the annotation from that layer. Attrs is a snapshot of
+// the attributes visible there, including attributes inherited from context.
+type Breadcrumb struct {
+	Message string
+	Attrs   []Attr
 }
 
-// Crumb represents a key-value pair
-type Crumb struct {
-	Key   string
-	Value interface{}
+// ContextError is an error that retains the context visible where it was
+// created or wrapped. It supports errors.Is, errors.As, and errors.Unwrap.
+// Wrapping does not log and does not emit telemetry.
+type ContextError struct {
+	msg   string
+	cause error
+	attrs []Attr
 }
 
-// Empty line to replace the removed category code
-
-// Error is a custom error type that wraps a standard error and supports key-value pairs.
-type Error struct {
-	Err    error
-	Msg    string
-	Crumbs []Crumb
-	Stack  []StackFrame
-}
-
-// Error implements the error interface.
-func (e *Error) Error() string {
-	if e.Msg == "" {
-		if e.Err != nil {
-			return e.Err.Error()
-		}
-		return "unknown error"
+// New returns an error annotated with the attributes on ctx and args.
+// args uses the same key-value rules as [With], and plain pairs are fields.
+func New(ctx context.Context, message string, args ...any) error {
+	return &ContextError{
+		msg:   message,
+		attrs: snapshot(ctx, args),
 	}
+}
 
-	if e.Err != nil {
-		return fmt.Sprintf("%s: %s", e.Msg, e.Err.Error())
+// Wrap returns an error that annotates err with message and with the
+// attributes on ctx and args. The cause is preserved. Wrapping a nil error
+// returns nil. The error being wrapped is not modified.
+func Wrap(ctx context.Context, err error, message string, args ...any) error {
+	if err == nil {
+		return nil
 	}
-
-	return e.Msg
-}
-
-// Unwrap returns the underlying error for errors.Is and errors.As compatibility.
-func (e *Error) Unwrap() error {
-	return e.Err
-}
-
-// GetCrumbs returns the key-value pairs associated with the error.
-func (e *Error) GetCrumbs() []Crumb {
-	return e.Crumbs
-}
-
-// GetStack returns the stack trace captured when the error was created.
-func (e *Error) GetStack() []StackFrame {
-	return e.Stack
-}
-
-// FormatStack returns a formatted string representation of the stack trace.
-func (e *Error) FormatStack() string {
-	if len(e.Stack) == 0 {
-		return "no stack trace available"
+	return &ContextError{
+		msg:   message,
+		cause: err,
+		attrs: snapshot(ctx, args),
 	}
-
-	var sb strings.Builder
-	for i, frame := range e.Stack {
-		if i > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString(fmt.Sprintf("%s\n\t%s:%d", frame.Function, frame.File, frame.Line))
-	}
-	return sb.String()
 }
 
-// ForceStack forces a stack trace to be captured even if disabled globally.
-// This is useful for critical errors where you always want stack traces.
-// Returns the same error for chaining.
-func (e *Error) ForceStack() *Error {
-	if len(e.Stack) == 0 {
-		e.captureStack(3) // Skip this function + caller
-	}
-	return e
+func snapshot(ctx context.Context, args []any) []Attr {
+	return overlay(collect(ctx), parseAttrs(args, PolicyField))
 }
 
-// captureStack captures the current stack trace.
-func (e *Error) captureStack(skip int) {
-	depth := StackTraceDepth
-	if depth <= 0 {
-		depth = 32 // Reasonable default if set to unlimited
+// Error returns a readable chain of annotations and causes. Attribute values
+// are not included.
+func (e *ContextError) Error() string {
+	if e == nil {
+		return ""
 	}
+	if e.cause == nil {
+		return e.msg
+	}
+	if e.msg == "" {
+		return e.cause.Error()
+	}
+	return e.msg + ": " + e.cause.Error()
+}
 
-	pcs := make([]uintptr, depth)
-	n := runtime.Callers(skip, pcs)
+// Unwrap returns the cause, or nil when this error started the chain.
+func (e *ContextError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
 
-	frames := runtime.CallersFrames(pcs[:n])
-	e.Stack = make([]StackFrame, 0, n)
+// Message returns the annotation added at this layer.
+func (e *ContextError) Message() string {
+	if e == nil {
+		return ""
+	}
+	return e.msg
+}
 
-	for {
-		frame, more := frames.Next()
+// Attrs returns a copy of the attributes captured at this layer.
+func (e *ContextError) Attrs() []Attr {
+	if e == nil {
+		return nil
+	}
+	return cloneAttrs(e.attrs)
+}
 
-		// Skip runtime and standard library frames
-		if strings.Contains(frame.File, "runtime/") {
-			if more {
-				continue
-			}
-			break
-		}
+// LogValue reports the error chain to log/slog.
+func (e *ContextError) LogValue() slog.Value {
+	if e == nil {
+		return slog.GroupValue()
+	}
+	return logValueForError(e)
+}
 
-		e.Stack = append(e.Stack, StackFrame{
-			Function: frame.Function,
-			File:     frame.File,
-			Line:     frame.Line,
+const maxErrorDepth = 64
+
+// Breadcrumbs walks err and returns one breadcrumb per [ContextError],
+// outermost first. Joined errors are visited in order. Non-Crumbs wrappers
+// are unwrapped but do not add a breadcrumb. A nil error returns nil.
+//
+// The walk stops on cycles and after 64 errors. Attribute slices in the
+// result are copies.
+func Breadcrumbs(err error) []Breadcrumb {
+	if err == nil {
+		return nil
+	}
+	var out []Breadcrumb
+	walkBreadcrumbs(err, map[error]struct{}{}, &out, 0)
+	return out
+}
+
+func walkBreadcrumbs(err error, seen map[error]struct{}, out *[]Breadcrumb, depth int) {
+	if depth > maxErrorDepth || !visit(err, seen) {
+		return
+	}
+	switch e := err.(type) {
+	case *ContextError:
+		*out = append(*out, Breadcrumb{
+			Message: e.msg,
+			Attrs:   cloneAttrs(e.attrs),
 		})
-
-		if !more {
-			break
+		walkBreadcrumbs(e.cause, seen, out, depth+1)
+	case interface{ Unwrap() []error }:
+		for _, u := range e.Unwrap() {
+			walkBreadcrumbs(u, seen, out, depth+1)
 		}
+	case interface{ Unwrap() error }:
+		walkBreadcrumbs(e.Unwrap(), seen, out, depth+1)
 	}
 }
 
-// New creates a new Error with context information and key-value pairs.
-func New(ctx context.Context, msg string, kv ...interface{}) error {
-	return newError(ctx, nil, msg, kv...)
-}
-
-// Wrap creates an Error with a message and key-value pairs.
-func Wrap(ctx context.Context, err error, msg string, kv ...interface{}) error {
+func visit(err error, seen map[error]struct{}) bool {
 	if err == nil {
-		return nil
+		return false
 	}
-	return newError(ctx, err, msg, kv...)
-}
-
-// Errorf creates a new Error with formatted message and context information.
-func Errorf(ctx context.Context, format string, args ...interface{}) error {
-	return newError(ctx, nil, fmt.Sprintf(format, args...), nil)
-}
-
-// Wrapf creates an Error with formatted message and context information.
-func Wrapf(ctx context.Context, err error, format string, args ...interface{}) error {
-	if err == nil {
-		return nil
+	if !reflect.TypeOf(err).Comparable() {
+		return true
 	}
-	return newError(ctx, err, fmt.Sprintf(format, args...), nil)
+	if _, ok := seen[err]; ok {
+		return false
+	}
+	seen[err] = struct{}{}
+	return true
 }
 
-// newError is a helper function to create errors with context
-func newError(ctx context.Context, err error, msg string, kv ...interface{}) error {
-	// Create crumbs slice
-	var crumbs []Crumb
-
-	// First, add any crumbs from the context
-	if ctx != nil {
-		if ctxCrumbs, ok := ctx.Value(crumbsKey{}).([]Crumb); ok {
-			crumbs = make([]Crumb, len(ctxCrumbs), len(ctxCrumbs)+len(kv)/2)
-			copy(crumbs, ctxCrumbs)
+// rootCause returns the first error that is outside a Crumbs chain.
+// A chain made only of ContextError values returns nil. Join errors are
+// returned whole so both branches remain visible to errors.Is.
+func rootCause(err error) error {
+	seen := map[error]struct{}{}
+	for depth := 0; err != nil && depth < maxErrorDepth; depth++ {
+		if !visit(err, seen) {
+			return nil
 		}
-	}
-
-	// If crumbs is still nil (no context crumbs), initialize it
-	if crumbs == nil {
-		crumbs = make([]Crumb, 0, len(kv)/2)
-	}
-
-	// Then add any key-value pairs passed directly
-	for i := 0; i+1 < len(kv); i += 2 {
-		key, ok := kv[i].(string)
-		if !ok {
+		if ce, ok := err.(*ContextError); ok {
+			err = ce.cause
 			continue
 		}
-		crumbs = append(crumbs, Crumb{Key: key, Value: kv[i+1]})
-	}
-
-	// Use the global configuration for stack trace capture
-	captureStack := CaptureStack
-
-	// Create the error
-	e := &Error{
-		Err:    err,
-		Msg:    msg,
-		Crumbs: crumbs,
-	}
-
-	// Capture the stack trace if needed
-	if captureStack {
-		e.captureStack(3) // Skip newError, Wrap/New, and caller
-	}
-
-	return e
-}
-
-// AddCrumb adds multiple crumbs (key-value pairs) to the context
-func AddCrumb(ctx context.Context, kv ...interface{}) context.Context {
-	if len(kv) == 0 {
-		return ctx
-	}
-
-	var crumbs []Crumb
-
-	// Get existing crumbs if any
-	if existing, ok := ctx.Value(crumbsKey{}).([]Crumb); ok {
-		// Create a copy to avoid modifying the existing slice in the context
-		crumbs = make([]Crumb, len(existing), len(existing)+len(kv)/2)
-		copy(crumbs, existing)
-	} else {
-		crumbs = make([]Crumb, 0, len(kv)/2)
-	}
-
-	// Add the new crumbs
-	for i := 0; i+1 < len(kv); i += 2 {
-		key, ok := kv[i].(string)
-		if !ok {
-			continue // Skip if key is not a string
+		if _, ok := err.(interface{ Unwrap() []error }); ok {
+			return err
 		}
-		crumbs = append(crumbs, Crumb{Key: key, Value: kv[i+1]})
+		if u, ok := err.(interface{ Unwrap() error }); ok {
+			next := u.Unwrap()
+			if next == nil {
+				return err
+			}
+			err = next
+			continue
+		}
+		return err
 	}
-
-	// Return new context with updated crumbs
-	return context.WithValue(ctx, crumbsKey{}, crumbs)
-}
-
-// GetCrumbs retrieves all crumbs from a context
-func GetCrumbs(ctx context.Context) []Crumb {
-	if ctx == nil {
-		return nil
-	}
-
-	if crumbs, ok := ctx.Value(crumbsKey{}).([]Crumb); ok {
-		// Return a copy to prevent modification
-		result := make([]Crumb, len(crumbs))
-		copy(result, crumbs)
-		return result
-	}
-
 	return nil
 }
-// FormatError returns a detailed string representation of the error,
-// optionally including stack trace, crumbs, and category
-func FormatError(err error, includeStack bool, includeCrumbs bool) string {
-	var sb strings.Builder
 
-	// Basic error message
-	sb.WriteString(err.Error())
-
-	// Try to get our custom error
-	var cerr *Error
-	if errors.As(err, &cerr) {
-		// Add crumbs if requested
-		if includeCrumbs && len(cerr.Crumbs) > 0 {
-			sb.WriteString("\nCrumbs:")
-			for _, crumb := range cerr.Crumbs {
-				sb.WriteString(fmt.Sprintf("\n  %s: %v", crumb.Key, crumb.Value))
-			}
-		}
-
-		// Add stack trace if requested
-		if includeStack && len(cerr.Stack) > 0 {
-			sb.WriteString("\nStack trace:")
-			for _, frame := range cerr.Stack {
-				sb.WriteString(fmt.Sprintf("\n  %s\n    %s:%d", frame.Function, frame.File, frame.Line))
-			}
-		}
+// Report writes one structured error log containing err and its breadcrumbs.
+// A nil error is ignored. Report does not wrap err and does not record a
+// metric or a span event.
+func Report(ctx context.Context, err error) {
+	if err == nil {
+		return
 	}
-
-	return sb.String()
+	Error(ctx, err.Error(), "error", err)
 }

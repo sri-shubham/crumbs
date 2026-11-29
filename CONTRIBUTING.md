@@ -2,6 +2,21 @@
 
 Thank you for considering contributing to Crumbs! This document provides guidelines and instructions for contributing to this project.
 
+## Development
+
+The core module and the optional `sdk` module are tested separately. Go 1.25 or newer is required.
+
+```bash
+go test ./...
+go test -race ./...
+go vet ./...
+go test -bench=. -benchmem ./...
+
+cd sdk
+go test -race ./...
+go vet ./...
+```
+
 ## Code of Conduct
 
 By participating in this project, you agree to abide by its Code of Conduct. Please be respectful and considerate of others.

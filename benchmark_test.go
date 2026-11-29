@@ -1,148 +1,96 @@
-package crumbs
+package crumbs_test
 
 import (
 	"context"
 	"errors"
-	"fmt"
+	"io"
+	"log/slog"
 	"testing"
+
+	"github.com/sri-shubham/crumbs"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
-var (
-	benchErr      = errors.New("benchmark error")
-	benchResult   error
-	benchCtxCrumb context.Context
-)
-
-// Benchmarks for error creation
-func BenchmarkErrorsNew(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		benchResult = errors.New("benchmark error")
+func BenchmarkWith(b *testing.B) {
+	parent := crumbs.With(context.Background(), "request_id", "req", "user_id", "user")
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = crumbs.With(parent, "order_id", "o1")
 	}
 }
 
-func BenchmarkCrumbsNew(b *testing.B) {
-	ctx := context.Background()
-	for i := 0; i < b.N; i++ {
-		benchResult = New(ctx, "benchmark error")
+func BenchmarkFields(b *testing.B) {
+	ctx := crumbs.With(context.Background(), "request_id", "req", "user_id", "user", "region", "india")
+	ctx = crumbs.With(ctx, "order_id", "o1")
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = crumbs.Fields(ctx)
 	}
 }
 
-func BenchmarkCrumbsNewWithCrumbs(b *testing.B) {
-	ctx := context.Background()
-	for i := 0; i < b.N; i++ {
-		benchResult = New(ctx, "benchmark error",
-			"key1", "value1",
-			"key2", 2,
-			"key3", true)
+func BenchmarkWrap(b *testing.B) {
+	ctx := crumbs.With(context.Background(), "request_id", "req", "order_id", "o1")
+	err := errors.New("connection reset")
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = crumbs.Wrap(ctx, err, "saving order", "table", "orders")
 	}
 }
 
-// Benchmarks for error wrapping
-func BenchmarkErrorsWrap(b *testing.B) {
-	for i := 0; i < b.N; i++ {
-		benchResult = fmt.Errorf("wrapped: %w", benchErr)
+func BenchmarkDebugDisabled(b *testing.B) {
+	crumbs.SetLogger(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError})))
+	b.Cleanup(func() { crumbs.SetLogger(nil) })
+	ctx := crumbs.With(context.Background(), "request_id", "req", "user_id", "user")
+	b.ReportAllocs()
+	for b.Loop() {
+		crumbs.Debug(ctx, "skipped")
 	}
 }
 
-func BenchmarkCrumbsWrap(b *testing.B) {
-	ctx := context.Background()
-	for i := 0; i < b.N; i++ {
-		benchResult = Wrap(ctx, benchErr, "wrapped")
+func BenchmarkInfo(b *testing.B) {
+	crumbs.SetLogger(slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	b.Cleanup(func() { crumbs.SetLogger(nil) })
+	ctx := crumbs.With(context.Background(), "request_id", "req", "user_id", "user")
+	b.ReportAllocs()
+	for b.Loop() {
+		crumbs.Info(ctx, "Order created", "status", "success")
 	}
 }
 
-func BenchmarkCrumbsWrapWithCrumbs(b *testing.B) {
-	ctx := context.Background()
-	for i := 0; i < b.N; i++ {
-		benchResult = Wrap(ctx, benchErr, "wrapped",
-			"key1", "value1",
-			"key2", 2,
-			"key3", true)
+func BenchmarkCount(b *testing.B) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	crumbs.SetMeterProvider(provider)
+	b.Cleanup(func() {
+		crumbs.SetMeterProvider(nil)
+		_ = provider.Shutdown(context.Background())
+	})
+	ctx := crumbs.With(context.Background(),
+		"request_id", "req",
+		crumbs.Label("region", "india"),
+	)
+	b.ReportAllocs()
+	for b.Loop() {
+		crumbs.Count(ctx, "orders.created", 1, "status", "success")
 	}
 }
 
-// Benchmarks for context operations
-func BenchmarkAddCrumb(b *testing.B) {
-	ctx := context.Background()
-	for i := 0; i < b.N; i++ {
-		benchCtxCrumb = AddCrumb(ctx, "key", "value")
+func BenchmarkRun(b *testing.B) {
+	reader := sdkmetric.NewManualReader()
+	meter := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	tracer := sdktrace.NewTracerProvider()
+	crumbs.SetMeterProvider(meter)
+	crumbs.SetTracerProvider(tracer)
+	b.Cleanup(func() {
+		crumbs.SetMeterProvider(nil)
+		crumbs.SetTracerProvider(nil)
+		_ = meter.Shutdown(context.Background())
+		_ = tracer.Shutdown(context.Background())
+	})
+	ctx := crumbs.With(context.Background(), "request_id", "req", crumbs.Label("region", "india"))
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = crumbs.Run(ctx, "order.create", func(context.Context) error { return nil })
 	}
-}
-
-func BenchmarkAddMultipleCrumbs(b *testing.B) {
-	ctx := context.Background()
-	for i := 0; i < b.N; i++ {
-		benchCtxCrumb = AddCrumb(ctx,
-			"key1", "value1",
-			"key2", 2,
-			"key3", true)
-	}
-}
-
-func BenchmarkGetCrumbs(b *testing.B) {
-	ctx := context.Background()
-	ctx = AddCrumb(ctx,
-		"key1", "value1",
-		"key2", 2,
-		"key3", true)
-
-	b.ResetTimer()
-	var result []Crumb
-	for i := 0; i < b.N; i++ {
-		result = GetCrumbs(ctx)
-	}
-	_ = result
-}
-
-// Benchmarks with stack traces
-func BenchmarkNewWithStackTraceEnabled(b *testing.B) {
-	ctx := context.Background()
-	origSetting := CaptureStack
-	CaptureStack = true
-	defer func() { CaptureStack = origSetting }()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		benchResult = New(ctx, "benchmark error")
-	}
-}
-
-func BenchmarkNewWithStackTraceDisabled(b *testing.B) {
-	ctx := context.Background()
-	origSetting := CaptureStack
-	CaptureStack = false
-	defer func() { CaptureStack = origSetting }()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		benchResult = New(ctx, "benchmark error")
-	}
-}
-
-// Benchmark error formatting
-func BenchmarkFormatError(b *testing.B) {
-	ctx := context.Background()
-	err := New(ctx, "benchmark error", "key1", "value1", "key2", 2)
-
-	b.ResetTimer()
-	var result string
-	for i := 0; i < b.N; i++ {
-		result = FormatError(err, false, true)
-	}
-	_ = result
-}
-
-func BenchmarkFormatErrorWithStack(b *testing.B) {
-	ctx := context.Background()
-	origSetting := CaptureStack
-	CaptureStack = true
-	err := New(ctx, "benchmark error", "key1", "value1", "key2", 2)
-	CaptureStack = origSetting
-
-	b.ResetTimer()
-	var result string
-	for i := 0; i < b.N; i++ {
-		result = FormatError(err, true, true)
-	}
-	_ = result
 }

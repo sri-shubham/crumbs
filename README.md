@@ -1,223 +1,281 @@
 # Crumbs
 
-[![Go Report Card](https://goreportcard.com/badge/github.com/sri-shubham/crumbs)](https://goreportcard.com/report/github.com/sri-shubham/crumbs)
-[![GoDoc](https://godoc.org/github.com/sri-shubham/crumbs?status.svg)](https://godoc.org/github.com/sri-shubham/crumbs)
-[![Coverage Status](https://coveralls.io/repos/github/sri-shubham/crumbs/badge.svg?branch=main)](https://coveralls.io/github/sri-shubham/crumbs?branch=main)
-[![GitHub Stars](https://img.shields.io/github/stars/sri-shubham/crumbs.svg)](https://github.com/sri-shubham/crumbs/stargazers)
-[![GitHub Issues](https://img.shields.io/github/issues/sri-shubham/crumbs.svg)](https://github.com/sri-shubham/crumbs/issues)
+Crumbs collects context once and reuses it on errors, logs, metrics, and traces.
 
-Crumbs is a lightweight, flexible error handling library for Go that adds context to your errors. It's designed to enhance error reporting while maintaining full compatibility with the standard library.
+```go
+func CreateOrder(ctx context.Context, order Order) error {
+    ctx = crumbs.With(ctx,
+        "order_id", order.ID,
+        "user_id", order.UserID,
+    )
 
-## Features
+    crumbs.Info(ctx, "Creating order")
 
-- **Key-Value Context**: Attach key-value pairs ("crumbs") to errors for better debugging and logging
-- **Context Integration**: Automatically gather context information from Go's `context.Context`
-- **Standard Library Compatible**: Works seamlessly with `errors.Is`, `errors.As`, and `errors.Unwrap`
-- **Optional Stack Traces**: Record stack traces when needed
-- **Logging Friendly**: Easily extract structured data for your logging system
+    if err := repo.Save(ctx, order); err != nil {
+        return crumbs.Wrap(ctx, err, "saving order")
+    }
 
-## Installation
+    crumbs.Count(ctx, "orders.created", 1)
+    crumbs.Info(ctx, "Order created")
+
+    return nil
+}
+```
+
+Crumbs is not a telemetry backend. Logging uses `log/slog`. Metrics and traces use the OpenTelemetry API. Nothing in the core module has to be configured before those calls are safe: logs go to `slog.Default`, and metrics and traces are no-ops until a provider exists.
+
+## Install
+
+The core module is enough to record context, errors, and logs, and to emit OpenTelemetry metrics and traces through providers the application already owns.
 
 ```bash
 go get github.com/sri-shubham/crumbs
 ```
 
-## Quick Start
+Go 1.25 or newer is required.
+
+## Five minutes
+
+Add attributes to the standard `context.Context`. A child inherits them. The parent does not change.
 
 ```go
-import (
-    "context"
-    "errors"
-    "fmt"
-    "github.com/sri-shubham/crumbs"
-)
+ctx = crumbs.With(ctx, "request_id", requestID)
+ctx = crumbs.With(ctx, "order_id", orderID)
 
-func main() {
-    ctx := context.Background()
-    
-    // Add crumbs to the context
-    ctx = crumbs.AddCrumb(ctx,
-        "requestID", "req-12345",
-        "userID", "user-abc",
-    )
-    
-    // Create a new error with additional crumbs
-    err := crumbs.New(ctx, "operation failed",
-        "operation", "getData",
-        "status", 500,
-    )
-    
-    // Print detailed error with crumbs
-    fmt.Println(crumbs.FormatError(err, false, true))
-    
-    // Works with standard errors package
-    baseErr := errors.New("connection failed")
-    wrappedErr := crumbs.Wrap(ctx, baseErr, "database error")
-    
-    if errors.Is(wrappedErr, baseErr) {
-        fmt.Println("Error identity preserved!")
-    }
+for _, attr := range crumbs.Fields(ctx) {
+    fmt.Println(attr.Key(), attr.Value(), attr.Policy())
 }
 ```
 
-## Core Concepts
+Plain pairs are fields. They are copied onto logs, errors, and spans. They are not metric labels. `crumbs.With` keeps the context's cancellation, deadline, and other values.
 
-### Creating Errors
+Duplicate keys use last-write-wins. That includes the policy, so a later `Field` replaces an earlier `Label` on the same key, and the other way around.
+
+## Without a collector
 
 ```go
-// Create a new error
-err := crumbs.New(ctx, "something went wrong")
+crumbs.SetLogger(slog.New(slog.NewTextHandler(os.Stdout, nil)))
+```
 
-// Create with key-value pairs
-err := crumbs.New(ctx, "request failed", 
-    "status", 404,
-    "path", "/users/123",
+`Count`, `Gauge`, `Observe`, `Start`, and `Run` can be called immediately. Until `SetMeterProvider` or `SetTracerProvider` is used, those signals are discarded. See `examples/basic`.
+
+## With an existing OpenTelemetry setup
+
+Pass the providers the process already owns. Crumbs does not replace the global OpenTelemetry providers and does not shut these down.
+
+```go
+crumbs.SetLogger(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+crumbs.SetMeterProvider(meterProvider)
+crumbs.SetTracerProvider(tracerProvider)
+```
+
+To ship logs through the OpenTelemetry slog bridge, wrap that bridge yourself and pass the resulting logger to `SetLogger`.
+
+## With a collector
+
+Managed setup lives in a separate module so the core library does not import the OTLP exporters.
+
+```bash
+go get github.com/sri-shubham/crumbs/sdk
+```
+
+```go
+shutdown, err := sdk.Init(ctx,
+    sdk.Service("order-service"),
+    sdk.Endpoint("localhost:4317"),
 )
-
-// Create with formatting
-err := crumbs.Errorf(ctx, "failed with code %d", 500)
+if err != nil {
+    return err
+}
+defer shutdown(ctx)
 ```
 
-### Wrapping Errors
+`Endpoint` opens an insecure OTLP/gRPC connection, which is what a local collector expects. For TLS, omit `Endpoint` and set the standard `OTEL_EXPORTER_OTLP_*` variables. `Init` also reads those variables, builds a resource from the environment, and installs W3C trace-context and baggage propagation when it creates providers.
+
+`shutdown` flushes only the providers `Init` created. A provider passed with `sdk.WithMeterProvider` or `sdk.WithTracerProvider` is left alone. Without an endpoint and without exporter environment variables, `Init` only configures logging.
+
+## Errors
+
+`New` and `Wrap` capture the attributes visible at that call. They do not log. Wrapping `nil` returns `nil`. The cause is unchanged, and `errors.Is`, `errors.As`, and `errors.Unwrap` work, including with joined errors.
 
 ```go
-// Wrap an existing error
-baseErr := errors.New("network timeout")
-err := crumbs.Wrap(ctx, baseErr, "API request failed")
+err := crumbs.New(ctx, "order not found")
+err = crumbs.Wrap(ctx, err, "fetching order", "table", "orders")
 
-// Wrap with key-value pairs
-err := crumbs.Wrap(ctx, baseErr, "database query failed",
-    "query", "SELECT * FROM users",
-    "params", []string{"id=123"},
-)
+var ce *crumbs.ContextError
+if errors.As(err, &ce) {
+    fmt.Println(ce.Message())
+}
 
-// Wrap with formatting
-err := crumbs.Wrapf(ctx, baseErr, "operation %s failed", "getData")
-```
-
-### Working with Context
-
-```go
-// Add crumbs to context
-ctx = crumbs.AddCrumb(ctx, "userID", "user-123")
-
-// Add multiple crumbs
-ctx = crumbs.AddCrumb(ctx, 
-    "requestID", "req-abc",
-    "traceID", "trace-xyz",
-    "timestamp", time.Now(),
-)
-
-// Get crumbs from context
-allCrumbs := crumbs.GetCrumbs(ctx)
-```
-
-### Stack Traces
-
-Stack traces are disabled by default for performance reasons but can be enabled when needed:
-
-```go
-// Enable stack traces globally
-crumbs.CaptureStack = true
-
-// Configure stack trace depth (0 for unlimited)
-crumbs.StackTraceDepth = 32
-
-// Force a stack trace for a specific error
-err := crumbs.New(ctx, "critical error").(*crumbs.Error)
-err = err.ForceStack()
-```
-
-### Error Formatting
-
-```go
-// Format error with crumbs
-formatted := crumbs.FormatError(err, false, true)
-
-// Format with stack trace
-formatted := crumbs.FormatError(err, true, true)
-```
-
-### Extracting Data
-
-```go
-if cerr, ok := err.(*crumbs.Error); ok {
-    // Get all crumbs (returns []Crumb)
-    allCrumbs := cerr.GetCrumbs()
-    for _, c := range allCrumbs {
-        fmt.Printf("Key: %s, Value: %v\n", c.Key, c.Value)
-    }
-    
-    // Get stack trace
-    stack := cerr.GetStack()
+for _, bc := range crumbs.Breadcrumbs(err) {
+    fmt.Println(bc.Message, bc.Attrs)
 }
 ```
 
-## Logging Integration
-
-Crumbs errors work great with structured logging:
+`Error()` stays a readable chain (`fetching order: order not found`) and does not dump attribute values. Report once, at the boundary:
 
 ```go
-func LogError(logger Logger, err error) {
-    if err == nil {
+crumbs.Report(ctx, err)
+```
+
+`Report` writes one error log containing the breadcrumbs. It does not record a metric or a span event.
+
+## Attribute policies
+
+```go
+ctx = crumbs.With(ctx,
+    crumbs.Field("request_id", requestID),
+    crumbs.Label("region", "india"),
+)
+```
+
+| Attribute | Logs | Errors | Metrics | Traces |
+| --- | --- | --- | --- | --- |
+| Field | yes | yes | no | yes |
+| Label | yes | yes | yes | yes |
+
+Values are stored by reference. Do not mutate a map or slice after passing it to Crumbs.
+
+A malformed argument list is skipped rather than panicking. An `Attr` is one argument. A string key consumes the next argument. A dangling key, an empty key, or a lone non-attribute value is ignored.
+
+## Logging
+
+```go
+crumbs.Debug(ctx, "Loading configuration")
+crumbs.Info(ctx, "Order created")
+crumbs.Warn(ctx, "Retrying operation")
+crumbs.Error(ctx, "Operation failed", "error", err)
+```
+
+Each call adds the context attributes, then the event attributes. Event attributes win on a duplicate key. A Crumbs error is logged as a structured group with its breadcrumbs. When a span is active, the record gains `trace_id` and `span_id` from that span.
+
+If the level is disabled, the call returns before it reads the context. The variadic slice at the call site is still allocated by Go when extra arguments are passed.
+
+## Metrics
+
+```go
+crumbs.Count(ctx, "orders.created", 1, "status", "success")
+crumbs.Gauge(ctx, "queue.depth", 42)
+crumbs.Observe(ctx, "order.duration", 0.25)
+```
+
+Only labels are metric dimensions: labels already on the context, plus arguments to the call. Plain pairs on a metric call are labels. Fields are not promoted, so a request id, trace id, or user id carried as a field cannot explode cardinality by accident. Label values still have to be bounded. Crumbs does not hash or drop high-cardinality strings.
+
+Label values must be strings, booleans, or numbers. Other types are omitted from the metric and remain available to logs and traces.
+
+Counters ignore a negative increment. Gauges and histograms ignore NaN and infinity. An empty name is ignored. The first instrument created for a name wins; recording the same name as a different kind later does nothing. Instruments are cached per meter provider.
+
+`crumbs.operation.calls` and `crumbs.operation.duration` are reserved for operations. The duration histogram is in seconds.
+
+Exemplars use the active span when the meter provider records them.
+
+## Operations
+
+```go
+err := crumbs.Run(ctx, "order.create", func(ctx context.Context) error {
+    return repo.Save(ctx, order)
+})
+```
+
+`Run` returns the callback error unchanged. A panic is recorded as a failure and then re-raised. The operation does not write an error log.
+
+Each completed operation records, exactly once:
+
+- `crumbs.operation.calls` with `operation` and `outcome` (`success` or `failure`)
+- `crumbs.operation.duration` in seconds, with the same labels
+- a child span named after the operation
+- span status and an error event on failure
+
+Labels and span attributes come from the context passed to `Run` or `Start`. Attributes added later on a child context belong to that child, not to the operation that already started. Nested operations become nested spans.
+
+For work that does not fit a callback:
+
+```go
+ctx, finish := crumbs.Start(ctx, "order.create")
+var err error
+defer func() { finish(err) }()
+
+err = repo.Save(ctx, order)
+return err
+```
+
+`defer finish(err)` is wrong: Go evaluates `err` immediately, while it is still nil. Call `finish` from a closure. `finish` is idempotent and safe to call from several goroutines. The first call records the telemetry.
+
+An empty operation name is recorded as `unknown`.
+
+## HTTP service
+
+```go
+func createOrder(w http.ResponseWriter, r *http.Request) {
+    var order Order
+    if err := json.NewDecoder(r.Body).Decode(&order); err != nil {
+        http.Error(w, "bad request", http.StatusBadRequest)
         return
     }
-    
-    msg := err.Error()
-    fields := map[string]interface{}{}
-    
-    var cerr *crumbs.Error
-    if errors.As(err, &cerr) {
-        // Add all crumbs as fields
-        for _, c := range cerr.GetCrumbs() {
-            fields[c.Key] = c.Value
+
+    ctx := crumbs.With(r.Context(),
+        "order_id", order.ID,
+        "user_id", order.UserID,
+        crumbs.Label("region", "india"),
+    )
+
+    err := crumbs.Run(ctx, "order.create", func(ctx context.Context) error {
+        crumbs.Info(ctx, "Creating order")
+        if err := save(ctx, order); err != nil {
+            return crumbs.Wrap(ctx, err, "saving order", "table", "orders")
         }
+        crumbs.Count(ctx, "orders.created", 1, "status", "success")
+        crumbs.Info(ctx, "Order created")
+        return nil
+    })
+    if err != nil {
+        crumbs.Report(ctx, err)
+        http.Error(w, "internal error", http.StatusInternalServerError)
+        return
     }
-    
-    logger.Error(msg, fields)
+
+    w.WriteHeader(http.StatusCreated)
 }
 ```
 
-## Examples
+The full program is `examples/http/main.go`.
 
-See the [examples](./examples) directory for comprehensive usage examples:
+## Trade-offs
 
-- Basic usage patterns
-- Context integration
-- Stack traces
-- Logging integration
-- Standard library errors compatibility
+- One context bag, four signals. Crumbs does not define its own logger, meter, or tracer interfaces.
+- The OTLP SDK and exporters are a separate module. Everyday use of the core module does not import them.
+- Last-write-wins is the only duplicate-key rule, and it replaces the policy as well as the value.
+- Mutable attribute values are not deep-copied.
+- Metric cardinality is protected by keeping ordinary fields off metrics, not by inspecting label values. Bounded names and label values are a caller requirement.
+- Stack traces are not captured.
+- Operation metrics use the attributes present when the operation starts.
+- The first instrument definition for a metric name is kept.
+- A handler that also injects `trace_id` and `span_id`, including the OpenTelemetry slog bridge, can show those ids twice. The bridge additionally stores them on the log record's trace fields, which is what correlates an exported log with a span.
 
-## Benchmarks
+## Layout
 
-Performance is a key consideration in error handling. Below are benchmark results comparing standard errors with Crumbs:
-
-```
-goos: darwin
-goarch: arm64
-pkg: github.com/sri-shubham/crumbs
-cpu: Apple M1
-BenchmarkErrorsNew-8                    85283263                13.82 ns/op           16 B/op           1 allocs/op
-BenchmarkCrumbsNew-8                    45591188                27.23 ns/op           80 B/op           1 allocs/op
-BenchmarkCrumbsNewWithCrumbs-8          22543290                56.04 ns/op          176 B/op           2 allocs/op
-BenchmarkErrorsWrap-8                   14096294                82.06 ns/op           56 B/op           2 allocs/op
-BenchmarkCrumbsWrap-8                   45918513                26.96 ns/op           80 B/op           1 allocs/op
-BenchmarkCrumbsWrapWithCrumbs-8         21582700                55.39 ns/op          176 B/op           2 allocs/op
-BenchmarkAddCrumb-8                     19820527                60.57 ns/op          104 B/op           3 allocs/op
-BenchmarkAddMultipleCrumbs-8            16305519                73.32 ns/op          168 B/op           3 allocs/op
-BenchmarkGetCrumbs-8                    43355341                27.47 ns/op           96 B/op           1 allocs/op
-BenchmarkNewWithStackTraceEnabled-8       904336              1322 ns/op             784 B/op           4 allocs/op
-BenchmarkNewWithStackTraceDisabled-8    45363045                26.17 ns/op           80 B/op           1 allocs/op
-BenchmarkFormatError-8                   4431264               271.9 ns/op           184 B/op           8 allocs/op
-BenchmarkFormatErrorWithStack-8          1276100               935.1 ns/op          1872 B/op          24 allocs/op
+```text
+crumbs/
+├── attributes.go
+├── context.go
+├── errors.go
+├── logs.go
+├── metrics.go
+├── operations.go
+├── config.go
+├── examples/
+├── sdk/          # optional OTLP module
+├── go.mod
+└── README.md
 ```
 
-For more detailed benchmark information and analysis, see [BENCHMARKS.md](./BENCHMARKS.md).
+## Development
 
-## Contributing
+```bash
+go test ./...
+go test -race ./...
+go vet ./...
+go test -bench=. -benchmem ./...
+```
 
-Contributions are welcome! Please read [CONTRIBUTING.md](./CONTRIBUTING.md) for details on how to contribute to this project.
-
-## License
-
-[MIT License](./LICENSE) - Copyright (c) 2025 Shubham Srivastava
+Run the same commands in `sdk` for the exporter module.
