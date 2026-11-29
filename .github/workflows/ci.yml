@@ -85,6 +85,9 @@ jobs:
     - name: Install the SDK as an external consumer
       env:
         COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        # The default proxy binds a raw commit to the repository root module.
+        # sdk is a nested module, so resolve that commit from the origin directly.
+        GOPROXY: direct
       run: |
         tmp=$(mktemp -d)
         cd "$tmp"
