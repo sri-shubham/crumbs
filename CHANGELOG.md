@@ -1,8 +1,20 @@
 # Changelog
 
-## Unreleased
+## v0.1.0 — 2026-12-03
 
-This is a ground-up redesign of the public API. There is no compatibility layer. The minimum Go version is 1.25. Logging uses `log/slog`. Metrics and traces use the OpenTelemetry API. OTLP export lives in the optional `github.com/sri-shubham/crumbs/sdk` module and speaks OTLP/gRPC only.
+Ground-up redesign of the public API. There is no compatibility layer. The minimum Go version is 1.25. Logging uses `log/slog`. Metrics and traces use the OpenTelemetry API. OTLP export lives in the optional `github.com/sri-shubham/crumbs/sdk` module and speaks OTLP/gRPC only.
+
+- Contextual attributes are immutable. `With` returns a child context and leaves the parent unchanged.
+- Errors carry the attributes visible at the call. `Breadcrumbs` and `Report` read that chain back out.
+- Logging goes through `log/slog`. `SetLogger` selects the logger; package functions emit the records.
+- Metrics and traces use the OpenTelemetry API and stay no-ops until a provider is installed.
+- `Start` and `Run` record one call counter, one duration histogram, and one span per operation.
+- `Field` stays off metric dimensions. `Label` is the only attribute policy copied onto metrics.
+- The SDK module is optional. It owns an OTLP/gRPC pipeline and shuts down only the providers it created.
+- Context, meters, and loggers are safe for concurrent use. Attribute lookup and instrument caching avoid extra allocation on the hot path.
+- These changes are intentional and breaking. Call sites written against the previous API have to move.
+
+### Migration
 
 The mapping below is a reference for readers of the previous API. It is not a commitment to keep the old names working.
 
@@ -27,7 +39,3 @@ Removed without a replacement:
 - The `logger.Logger` interface and `integrations/slog.Adapter.With`.
 - String formatting helpers. Call `fmt.Sprintf` at the call site.
 - Stack traces and secret redaction.
-
-No release is tagged for this redesign yet. Until one is, consumers should use a commit pseudo-version rather than `v0.0.0`.
-
-Merge the redesign with a merge commit. The SDK module requires a specific core commit, and that commit has to stay reachable from the default branch after the feature branch is deleted. A squash merge removes it from the history of `main`. Tag the core module first, for example `v0.1.0`. Update `sdk/go.mod` to require that version, then tag the SDK module `sdk/v0.1.0`.
