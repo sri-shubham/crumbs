@@ -16,11 +16,17 @@ import (
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
+	"go.opentelemetry.io/otel/metric"
+	metricembedded "go.opentelemetry.io/otel/metric/embedded"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
+	traceembedded "go.opentelemetry.io/otel/trace/embedded"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 )
 
 // Init configures Crumbs. It installs W3C trace-context and baggage propagation.
@@ -47,10 +53,16 @@ import (
 // Init is one managed session at a time. A second call while that session is
 // active returns [ErrAlreadyInitialized] and does not create another exporter
 // or wrap the logger again. Shutdown is idempotent. After it returns, Init may
-// be called again; logging that was installed for the previous session keeps
-// its application handler, and a new exporter is attached once rather than
-// nested. A logger derived with With or WithGroup before shutdown keeps the
-// handler it already has and is not updated.
+// be called again. A new session that creates exporters installs those new
+// providers. A new session with no exporter leaves the meter and tracer as
+// they are.
+//
+// The logger follows what is selected when the new session starts. The handler
+// saved from the previous session is reused only when the Crumbs logger is
+// still the one that session installed, and the new bridge is attached once.
+// crumbs.SetLogger(nil) selects slog.Default for the next session. A logger
+// derived with With or WithGroup before shutdown keeps the handler it already
+// has and is not updated.
 //
 // Attributes and groups already bound on the application logger stay on that
 // logger's handler. They are not copied onto the OpenTelemetry bridge, because
@@ -59,8 +71,12 @@ import (
 // handlers can also disagree about which levels are enabled.
 //
 // After shutdown, local logging still uses the application handler. Export
-// stops because the owned providers are closed. Crumbs does not change
-// slog.Default. A nil context is treated as context.Background.
+// stops because the owned providers are closed. Meter and tracer values this
+// session installed then delegate to a no-op, so later recordings are
+// discarded instead of using the closed providers. A provider the application
+// installed after Init, or passed to WithMeterProvider or WithTracerProvider,
+// is left in place and is not shut down. Crumbs does not change slog.Default.
+// A nil context is treated as context.Background.
 func Init(ctx context.Context, opts ...Option) (func(context.Context) error, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -101,8 +117,8 @@ func Init(ctx context.Context, opts ...Option) (func(context.Context) error, err
 		return nil, err
 	}
 
-	var ownedTracer *sdktrace.TracerProvider
-	var ownedMeter *sdkmetric.MeterProvider
+	var ownedTracer *tracerGate
+	var ownedMeter *meterGate
 	var ownedLogger *sdklog.LoggerProvider
 
 	if exportConfigured(cfg.endpoint) {
@@ -114,16 +130,26 @@ func Init(ctx context.Context, opts ...Option) (func(context.Context) error, err
 			if err != nil {
 				return fail(err)
 			}
-			ownedTracer = provider
-			shutdowns = append(shutdowns, provider.Shutdown)
+			gate := &tracerGate{provider: provider}
+			ownedTracer = gate
+			shutdowns = append(shutdowns, func(shutdownCtx context.Context) error {
+				err := provider.Shutdown(shutdownCtx)
+				gate.retire()
+				return err
+			})
 		}
 		if cfg.meter == nil {
 			provider, err := newMeterProvider(ctx, res, cfg.endpoint)
 			if err != nil {
 				return fail(err)
 			}
-			ownedMeter = provider
-			shutdowns = append(shutdowns, provider.Shutdown)
+			gate := &meterGate{provider: provider}
+			ownedMeter = gate
+			shutdowns = append(shutdowns, func(shutdownCtx context.Context) error {
+				err := provider.Shutdown(shutdownCtx)
+				gate.retire()
+				return err
+			})
 		}
 		provider, err := newLoggerProvider(ctx, res, cfg.endpoint)
 		if err != nil {
@@ -344,15 +370,54 @@ func applicationHandler(explicit *slog.Logger) slog.Handler {
 	sessionMu.Unlock()
 	current := crumbs.Logger()
 	if current == nil {
-		if base != nil {
-			return base
-		}
 		return dynamicDefault{}
 	}
 	if current == currentInstalled && base != nil {
 		return base
 	}
 	return current.Handler()
+}
+
+// meterGate is the meter provider a managed session installs. Shutdown closes
+// the owned SDK provider and points later calls at a no-op. The gate value
+// stays in place, so an application provider installed later is not replaced.
+type meterGate struct {
+	metricembedded.MeterProvider
+	mu       sync.RWMutex
+	provider metric.MeterProvider
+}
+
+func (g *meterGate) Meter(name string, opts ...metric.MeterOption) metric.Meter {
+	g.mu.RLock()
+	provider := g.provider
+	g.mu.RUnlock()
+	return provider.Meter(name, opts...)
+}
+
+func (g *meterGate) retire() {
+	g.mu.Lock()
+	g.provider = metricnoop.NewMeterProvider()
+	g.mu.Unlock()
+}
+
+// tracerGate is the tracer equivalent of [meterGate].
+type tracerGate struct {
+	traceembedded.TracerProvider
+	mu       sync.RWMutex
+	provider trace.TracerProvider
+}
+
+func (g *tracerGate) Tracer(name string, opts ...trace.TracerOption) trace.Tracer {
+	g.mu.RLock()
+	provider := g.provider
+	g.mu.RUnlock()
+	return provider.Tracer(name, opts...)
+}
+
+func (g *tracerGate) retire() {
+	g.mu.Lock()
+	g.provider = tracenoop.NewTracerProvider()
+	g.mu.Unlock()
 }
 
 // dynamicDefault forwards each record to the process default at call time.

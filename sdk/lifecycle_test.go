@@ -7,10 +7,16 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sri-shubham/crumbs"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func TestRepeatedAndConcurrentInit(t *testing.T) {
@@ -157,6 +163,187 @@ func TestLoggingAfterShutdownKeepsLocalAndStopsExport(t *testing.T) {
 type memoryExporter struct {
 	mu      sync.Mutex
 	records []sdklog.Record
+}
+
+func TestLoggerResetBetweenSessions(t *testing.T) {
+	restoreTelemetry(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var custom bytes.Buffer
+	customLogger := slog.New(slog.NewJSONHandler(&custom, nil)).With("component", "orders")
+	crumbs.SetLogger(customLogger)
+
+	shutdown, err := Init(ctx, Endpoint("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crumbs.Info(crumbs.With(context.Background(), "order_id", "o1"), "first", "status", "ok")
+	shutdownWithTimeout(t, shutdown)
+	if !bytes.Contains(custom.Bytes(), []byte(`"component":"orders"`)) || !bytes.Contains(custom.Bytes(), []byte(`"order_id":"o1"`)) || !bytes.Contains(custom.Bytes(), []byte(`"status":"ok"`)) {
+		t.Fatalf("first log = %s", custom.String())
+	}
+
+	crumbs.SetLogger(nil)
+	var fallback bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&fallback, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	shutdown, err = Init(ctx, Endpoint("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crumbs.Info(crumbs.With(context.Background(), "order_id", "o2"), "second")
+	shutdownWithTimeout(t, shutdown)
+	if bytes.Contains(custom.Bytes(), []byte(`"msg":"second"`)) {
+		t.Fatalf("reset logger kept the previous handler: %s", custom.String())
+	}
+	if !bytes.Contains(fallback.Bytes(), []byte(`"msg":"second"`)) || !bytes.Contains(fallback.Bytes(), []byte(`"order_id":"o2"`)) {
+		t.Fatalf("default log = %s", fallback.String())
+	}
+	if bytes.Count(fallback.Bytes(), []byte("\n")) != 1 {
+		t.Fatalf("default log lines = %s", fallback.String())
+	}
+
+	var replacement bytes.Buffer
+	crumbs.SetLogger(slog.New(slog.NewJSONHandler(&replacement, nil)))
+	shutdown, err = Init(ctx, Endpoint("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crumbs.Info(context.Background(), "third")
+	shutdownWithTimeout(t, shutdown)
+	if bytes.Contains(fallback.Bytes(), []byte(`"msg":"third"`)) || !bytes.Contains(replacement.Bytes(), []byte(`"msg":"third"`)) {
+		t.Fatalf("fallback = %s replacement = %s", fallback.String(), replacement.String())
+	}
+
+	shutdown, err = Init(ctx, Endpoint("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	crumbs.Info(crumbs.With(context.Background(), "order_id", "o4"), "fourth")
+	shutdownWithTimeout(t, shutdown)
+	if bytes.Count(replacement.Bytes(), []byte("\n")) != 2 || !bytes.Contains(replacement.Bytes(), []byte(`"order_id":"o4"`)) {
+		t.Fatalf("reinitialized log = %s", replacement.String())
+	}
+}
+
+func TestShutdownRetiresOwnedProviders(t *testing.T) {
+	restoreTelemetry(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	shutdown, err := Init(ctx, Endpoint("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	meter := otel.GetMeterProvider()
+	tracer := otel.GetTracerProvider()
+	if _, ok := meter.(*meterGate); !ok {
+		t.Fatalf("meter = %T", meter)
+	}
+	if _, ok := tracer.(*tracerGate); !ok {
+		t.Fatalf("tracer = %T", tracer)
+	}
+	shutdownWithTimeout(t, shutdown)
+	shutdownWithTimeout(t, shutdown)
+
+	meterGate := meter.(*meterGate)
+	meterGate.mu.RLock()
+	_, meterStillOwned := meterGate.provider.(*sdkmetric.MeterProvider)
+	meterGate.mu.RUnlock()
+	if meterStillOwned {
+		t.Fatal("shutdown left the closed meter provider installed")
+	}
+	tracerGate := tracer.(*tracerGate)
+	tracerGate.mu.RLock()
+	_, tracerStillOwned := tracerGate.provider.(*sdktrace.TracerProvider)
+	tracerGate.mu.RUnlock()
+	if tracerStillOwned {
+		t.Fatal("shutdown left the closed tracer provider installed")
+	}
+	crumbs.Count(context.Background(), "orders.retired", 1)
+	retired, finish := crumbs.Start(context.Background(), "retired")
+	finish(nil)
+	if trace.SpanFromContext(retired).SpanContext().IsValid() {
+		t.Fatal("shutdown left the closed tracer recording")
+	}
+
+	again, err := Init(context.Background(), Service("order-service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otel.GetMeterProvider() != meter || otel.GetTracerProvider() != tracer {
+		t.Fatal("Init without exporters replaced the installed providers")
+	}
+	if err := again(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	next, err := Init(ctx, Endpoint("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otel.GetMeterProvider() == meter || otel.GetTracerProvider() == tracer {
+		t.Fatal("new session kept the previous providers")
+	}
+	shutdownWithTimeout(t, next)
+}
+
+func TestShutdownLeavesApplicationProviders(t *testing.T) {
+	restoreTelemetry(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	shutdown, err := Init(ctx, Endpoint("127.0.0.1:1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reader := sdkmetric.NewManualReader()
+	meter := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = meter.Shutdown(context.Background()) })
+	tracer := sdktrace.NewTracerProvider()
+	t.Cleanup(func() { _ = tracer.Shutdown(context.Background()) })
+	crumbs.SetMeterProvider(meter)
+	otel.SetMeterProvider(meter)
+	crumbs.SetTracerProvider(tracer)
+	otel.SetTracerProvider(tracer)
+
+	shutdownWithTimeout(t, shutdown)
+	if otel.GetMeterProvider() != meter || otel.GetTracerProvider() != tracer {
+		t.Fatal("shutdown replaced providers installed by the application")
+	}
+	crumbs.Count(context.Background(), "orders.kept", 1)
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	if got := sumByName(rm, "orders.kept"); got != 1 {
+		t.Fatalf("counter = %d", got)
+	}
+	kept, finish := crumbs.Start(context.Background(), "kept")
+	finish(nil)
+	if !trace.SpanFromContext(kept).SpanContext().IsValid() {
+		t.Fatal("application tracer was not used")
+	}
+}
+
+func sumByName(rm metricdata.ResourceMetrics, name string) int64 {
+	for _, scope := range rm.ScopeMetrics {
+		for _, metric := range scope.Metrics {
+			if metric.Name != name {
+				continue
+			}
+			sum := metric.Data.(metricdata.Sum[int64])
+			if len(sum.DataPoints) == 0 {
+				return 0
+			}
+			return sum.DataPoints[0].Value
+		}
+	}
+	return 0
 }
 
 func (e *memoryExporter) Export(_ context.Context, records []sdklog.Record) error {

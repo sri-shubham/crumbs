@@ -29,3 +29,5 @@ Removed without a replacement:
 - Stack traces and secret redaction.
 
 No release is tagged for this redesign yet. Until one is, consumers should use a commit pseudo-version rather than `v0.0.0`.
+
+Merge the redesign with a merge commit. The SDK module requires a specific core commit, and that commit has to stay reachable from the default branch after the feature branch is deleted. A squash merge removes it from the history of `main`. Tag the core module first, for example `v0.1.0`. Update `sdk/go.mod` to require that version, then tag the SDK module `sdk/v0.1.0`.

@@ -20,9 +20,17 @@
 //
 // Call Init once at startup. A second call before shutdown returns
 // ErrAlreadyInitialized. Shutdown is safe to call more than once, and Init
-// may be called again after it returns. Attributes already bound with
-// slog.Logger.With stay on that logger; put attributes that must reach every
-// signal on the context with crumbs.With.
+// may be called again after it returns. The next session reuses the previous
+// application handler only while the Crumbs logger is still the one Init
+// installed. crumbs.SetLogger(nil) makes the next session follow slog.Default.
+// Attributes already bound with slog.Logger.With stay on that logger; put
+// attributes that must reach every signal on the context with crumbs.With.
+//
+// Shutdown closes only providers Init created. Those meter and tracer values
+// then delegate to a no-op. A later Init with no exporter leaves whatever
+// meter and tracer are already installed, including that no-op. A later Init
+// that creates exporters installs the new providers. Providers supplied by
+// the application are not closed and are not overwritten.
 //
 // Exporters owned by Init speak OTLP/gRPC only. A global or signal-specific
 // OTEL_EXPORTER_OTLP_*_PROTOCOL value other than grpc makes Init return an
