@@ -44,12 +44,36 @@ import (
 // this call creates. A signal-specific value wins over the global one.
 // Protocols for providers passed in by the caller are not inspected.
 //
-// Calling the returned function is always safe, including more than once.
-// A nil context is treated as context.Background.
+// Init is one managed session at a time. A second call while that session is
+// active returns [ErrAlreadyInitialized] and does not create another exporter
+// or wrap the logger again. Shutdown is idempotent. After it returns, Init may
+// be called again; logging that was installed for the previous session keeps
+// its application handler, and a new exporter is attached once rather than
+// nested. A logger derived with With or WithGroup before shutdown keeps the
+// handler it already has and is not updated.
+//
+// Attributes and groups already bound on the application logger stay on that
+// logger's handler. They are not copied onto the OpenTelemetry bridge, because
+// a slog.Handler does not reveal them. Attributes from crumbs.With and from
+// the logging call itself are on the record and reach both handlers. The two
+// handlers can also disagree about which levels are enabled.
+//
+// After shutdown, local logging still uses the application handler. Export
+// stops because the owned providers are closed. Crumbs does not change
+// slog.Default. A nil context is treated as context.Background.
 func Init(ctx context.Context, opts ...Option) (func(context.Context) error, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := beginSession(); err != nil {
+		return nil, err
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			endSession()
+		}
+	}()
 	cfg := config{}
 	for _, opt := range opts {
 		if opt != nil {
@@ -131,6 +155,7 @@ func Init(ctx context.Context, opts ...Option) (func(context.Context) error, err
 		))
 	}
 
+	succeeded = true
 	var once sync.Once
 	var shutdownErr error
 	return func(shutdownCtx context.Context) error {
@@ -139,9 +164,38 @@ func Init(ctx context.Context, opts ...Option) (func(context.Context) error, err
 		}
 		once.Do(func() {
 			shutdownErr = release(shutdownCtx)
+			endSession()
 		})
 		return shutdownErr
 	}, nil
+}
+
+// ErrAlreadyInitialized is returned when Init is called while a previous
+// managed session is still active. Shut that session down before calling Init
+// again.
+var ErrAlreadyInitialized = errors.New("crumbs: sdk already initialized")
+
+var (
+	sessionMu   sync.Mutex
+	sessionLive bool
+	sessionBase slog.Handler
+	installed   *slog.Logger
+)
+
+func beginSession() error {
+	sessionMu.Lock()
+	defer sessionMu.Unlock()
+	if sessionLive {
+		return ErrAlreadyInitialized
+	}
+	sessionLive = true
+	return nil
+}
+
+func endSession() {
+	sessionMu.Lock()
+	sessionLive = false
+	sessionMu.Unlock()
 }
 
 // newSDKResource builds the process resource. Tests replace it to exercise
@@ -261,30 +315,42 @@ func newLoggerProvider(ctx context.Context, res *resource.Resource, endpoint str
 }
 
 func installLogger(explicit *slog.Logger, provider *sdklog.LoggerProvider) {
-	if provider == nil {
-		if explicit != nil {
-			crumbs.SetLogger(explicit)
-		}
-		return
+	handler := applicationHandler(explicit)
+	var logger *slog.Logger
+	if provider != nil {
+		bridge := otelslog.NewHandler("github.com/sri-shubham/crumbs", otelslog.WithLoggerProvider(provider))
+		logger = slog.New(fanout{handlers: []slog.Handler{handler, bridge}})
+	} else if explicit != nil {
+		logger = explicit
 	}
-	handler := loggerHandler(explicit)
-	bridge := otelslog.NewHandler("github.com/sri-shubham/crumbs", otelslog.WithLoggerProvider(provider))
-	crumbs.SetLogger(slog.New(bridged{
-		fanout: fanout{handlers: []slog.Handler{handler, bridge}},
-		base:   handler,
-	}))
+	sessionMu.Lock()
+	sessionBase = handler
+	if logger != nil {
+		installed = logger
+	}
+	sessionMu.Unlock()
+	if logger != nil {
+		crumbs.SetLogger(logger)
+	}
 }
 
-func loggerHandler(explicit *slog.Logger) slog.Handler {
+func applicationHandler(explicit *slog.Logger) slog.Handler {
 	if explicit != nil {
 		return explicit.Handler()
 	}
+	sessionMu.Lock()
+	base := sessionBase
+	currentInstalled := installed
+	sessionMu.Unlock()
 	current := crumbs.Logger()
 	if current == nil {
+		if base != nil {
+			return base
+		}
 		return dynamicDefault{}
 	}
-	if existing, ok := current.Handler().(bridged); ok {
-		return existing.base
+	if current == currentInstalled && base != nil {
+		return base
 	}
 	return current.Handler()
 }

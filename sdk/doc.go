@@ -18,6 +18,12 @@
 // not create providers and does not replace a logger the application already
 // set. Metrics and traces stay no-ops, so a process can run with no collector.
 //
+// Call Init once at startup. A second call before shutdown returns
+// ErrAlreadyInitialized. Shutdown is safe to call more than once, and Init
+// may be called again after it returns. Attributes already bound with
+// slog.Logger.With stay on that logger; put attributes that must reach every
+// signal on the context with crumbs.With.
+//
 // Exporters owned by Init speak OTLP/gRPC only. A global or signal-specific
 // OTEL_EXPORTER_OTLP_*_PROTOCOL value other than grpc makes Init return an
 // error. The signal-specific variable wins. Protocols for providers supplied

@@ -6,9 +6,13 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"sync"
 	"testing"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 func TestUnexportedAttributePaths(t *testing.T) {
@@ -73,52 +77,121 @@ func TestUnexportedAttributePaths(t *testing.T) {
 	}
 }
 
-func TestSameProviderCases(t *testing.T) {
-	if identityOf(nil) != (providerIdentity{}) {
-		t.Fatal("nil provider identity")
+func TestGlobalProviderIdentity(t *testing.T) {
+	previous := otel.GetMeterProvider()
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		SetMeterProvider(nil)
+	})
+
+	SetMeterProvider(nil)
+	state := loadState()
+	cached := &meterGeneration{epoch: state.meterEpoch, provider: nil}
+	if cached.matches(state) {
+		t.Fatal("a nil provider matched the global provider")
 	}
-	if !sameProvider(nil, nil) || sameProvider(nil, "x") || sameProvider("x", nil) {
-		t.Fatal("nil comparison")
+
+	real := sdkmetric.NewMeterProvider()
+	t.Cleanup(func() { _ = real.Shutdown(context.Background()) })
+	otel.SetMeterProvider(real)
+	SetMeterProvider(nil)
+	state = loadState()
+	cached = &meterGeneration{epoch: state.meterEpoch, provider: real}
+	if !cached.matches(state) {
+		t.Fatal("the active global provider was treated as a change")
 	}
-	if !sameProvider(1, 1) || sameProvider(1, 2) {
-		t.Fatal("comparable values")
+	var nilPointer *sdkmetric.MeterProvider
+	otel.SetMeterProvider(nilPointer)
+	if cached.matches(state) {
+		t.Fatal("a nil pointer matched the previous provider")
 	}
-	if sameProvider("left", 1) {
-		t.Fatal("different types compared equal")
+	otel.SetMeterProvider(previous)
+
+	type wrapped struct{ metric.MeterProvider }
+	first := wrapped{sdkmetric.NewMeterProvider()}
+	second := wrapped{sdkmetric.NewMeterProvider()}
+	t.Cleanup(func() {
+		_ = first.MeterProvider.(*sdkmetric.MeterProvider).Shutdown(context.Background())
+		_ = second.MeterProvider.(*sdkmetric.MeterProvider).Shutdown(context.Background())
+	})
+	otel.SetMeterProvider(first)
+	SetMeterProvider(nil)
+	Count(context.Background(), "orders.identity", 1)
+	otel.SetMeterProvider(second)
+	Count(context.Background(), "orders.identity", 1)
+	otel.SetMeterProvider(real)
+	Count(context.Background(), "orders.identity", 1)
+}
+
+func TestStaleRotationKeepsTheNewerProvider(t *testing.T) {
+	ctx := context.Background()
+	readerA := sdkmetric.NewManualReader()
+	providerA := sdkmetric.NewMeterProvider(sdkmetric.WithReader(readerA))
+	readerB := sdkmetric.NewManualReader()
+	providerB := sdkmetric.NewMeterProvider(sdkmetric.WithReader(readerB))
+	t.Cleanup(func() {
+		beforeRotate = nil
+		SetMeterProvider(nil)
+		_ = providerA.Shutdown(context.Background())
+		_ = providerB.Shutdown(context.Background())
+	})
+
+	SetMeterProvider(providerA)
+	instruments.current.Store(nil)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	beforeRotate = func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
 	}
-	left := &struct{ n int }{1}
-	right := &struct{ n int }{1}
-	if !sameProvider(left, left) || sameProvider(left, right) {
-		t.Fatal("pointer identity")
-	}
-	var nilPtr *struct{}
-	if !sameProvider(nilPtr, nilPtr) || sameProvider(nilPtr, left) {
-		t.Fatal("nil pointer comparison")
-	}
-	if sameProvider(map[string]int{"a": 1}, map[string]int{"a": 1}) {
-		t.Fatal("distinct maps compared equal")
-	}
-	ch := make(chan int)
-	if !sameProvider(ch, ch) {
-		t.Fatal("channel identity")
-	}
-	type incomparable struct{ xs []int }
-	leftInc := incomparable{xs: []int{1}}
-	rightInc := incomparable{xs: []int{1}}
-	if len(leftInc.xs) != len(rightInc.xs) || sameProvider(leftInc, rightInc) {
-		t.Fatal("incomparable values compared equal")
-	}
-	type boxed struct{ v any }
-	func() {
-		defer func() {
-			if recover() != nil {
-				t.Fatal("sameProvider panicked on an interface holding a slice")
-			}
-		}()
-		if sameProvider(boxed{v: []int{1}}, boxed{v: map[string]int{"a": 1}}) {
-			t.Fatal("uncomparable interface values compared equal")
-		}
+
+	done := make(chan struct{})
+	go func() {
+		Count(ctx, "orders.stale", 1)
+		close(done)
 	}()
+	<-entered
+
+	SetMeterProvider(providerB)
+	instruments.finishRotate()
+	close(release)
+	<-done
+
+	if got := instruments.current.Load().provider; got != providerB {
+		t.Fatalf("published provider = %T, want the newer provider", got)
+	}
+	Count(ctx, "orders.stale", 1)
+
+	metricsA := readSum(t, readerA, "orders.stale")
+	metricsB := readSum(t, readerB, "orders.stale")
+	if metricsA != 0 || metricsB != 2 {
+		t.Fatalf("stale generation published: A=%d B=%d", metricsA, metricsB)
+	}
+}
+
+func readSum(t *testing.T, reader *sdkmetric.ManualReader, name string) int64 {
+	t.Helper()
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range rm.ScopeMetrics {
+		for _, metric := range m.Metrics {
+			if metric.Name != name {
+				continue
+			}
+			sum := metric.Data.(metricdata.Sum[int64])
+			if len(sum.DataPoints) == 0 {
+				return 0
+			}
+			return sum.DataPoints[0].Value
+		}
+	}
+	return 0
 }
 
 func TestErrorWalkEdges(t *testing.T) {

@@ -160,22 +160,15 @@ func TestInitBridgesExistingLoggerOnce(t *testing.T) {
 	if !bytes.Contains(first, []byte(`"msg":"visible"`)) || !bytes.Contains(first, []byte(`"service":"orders"`)) {
 		t.Fatalf("log = %s", first)
 	}
-	if _, ok := crumbs.Logger().Handler().(bridged); !ok {
+	if _, ok := crumbs.Logger().Handler().(fanout); !ok {
 		t.Fatalf("handler = %T", crumbs.Logger().Handler())
 	}
-
-	shutdown, err = Init(ctx, Endpoint("127.0.0.1:1"))
-	if err != nil {
-		t.Fatal(err)
+	if _, err := Init(ctx, Endpoint("127.0.0.1:1")); !errors.Is(err, ErrAlreadyInitialized) {
+		t.Fatalf("second Init err = %v", err)
 	}
-	defer shutdownWithTimeout(t, shutdown)
 	crumbs.Error(context.Background(), "again")
-	lines := bytes.Count(buf.Bytes(), []byte("\n"))
-	if lines != 2 {
-		t.Fatalf("lines = %d, log = %s", lines, buf.String())
-	}
-	if _, ok := crumbs.Logger().Handler().(bridged); !ok {
-		t.Fatal("second Init dropped the bridge")
+	if bytes.Count(buf.Bytes(), []byte("\n")) != 2 {
+		t.Fatalf("log = %s", buf.String())
 	}
 }
 
@@ -199,7 +192,11 @@ func TestInitUsesExplicitLoggerWithBridge(t *testing.T) {
 func TestOTLPProtocolConfiguration(t *testing.T) {
 	restoreTelemetry(t)
 	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
-	if _, err := Init(context.Background(), Service("order-service")); err != nil {
+	shutdown, err := Init(context.Background(), Service("order-service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shutdown(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Init(context.Background(), Endpoint("127.0.0.1:1")); err == nil {
@@ -217,7 +214,7 @@ func TestOTLPProtocolConfiguration(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "grpc")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	shutdown, err := Init(ctx,
+	shutdown, err = Init(ctx,
 		Endpoint("127.0.0.1:1"),
 		WithTracerProvider(sdktrace.NewTracerProvider()),
 		WithMeterProvider(sdkmetric.NewMeterProvider()),
@@ -390,5 +387,10 @@ func restoreTelemetry(t *testing.T) {
 		crumbs.SetLogger(nil)
 		crumbs.SetTracerProvider(nil)
 		crumbs.SetMeterProvider(nil)
+		sessionMu.Lock()
+		sessionLive = false
+		sessionBase = nil
+		installed = nil
+		sessionMu.Unlock()
 	})
 }

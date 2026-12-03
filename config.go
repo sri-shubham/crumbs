@@ -14,10 +14,12 @@ import (
 const instrumentationName = "github.com/sri-shubham/crumbs"
 
 // runtimeState is replaced as a whole so readers never observe a half update.
+// meterEpoch changes on every SetMeterProvider call, including a reset to nil.
 type runtimeState struct {
-	logger *slog.Logger
-	meter  metric.MeterProvider
-	tracer trace.TracerProvider
+	logger     *slog.Logger
+	meter      metric.MeterProvider
+	meterEpoch uint64
+	tracer     trace.TracerProvider
 }
 
 var (
@@ -68,6 +70,7 @@ func Logger() *slog.Logger {
 func SetMeterProvider(provider metric.MeterProvider) {
 	updateState(func(s *runtimeState) {
 		s.meter = provider
+		s.meterEpoch++
 	})
 }
 
@@ -78,13 +81,6 @@ func SetTracerProvider(provider trace.TracerProvider) {
 	updateState(func(s *runtimeState) {
 		s.tracer = provider
 	})
-}
-
-func meterProvider() metric.MeterProvider {
-	if p := loadState().meter; p != nil {
-		return p
-	}
-	return otel.GetMeterProvider()
 }
 
 func tracer() trace.Tracer {

@@ -48,8 +48,10 @@ func Endpoint(addr string) Option {
 
 // WithLogger sets the slog logger Crumbs writes to. When telemetry is
 // exported, Init also forwards those records through the OpenTelemetry slog
-// bridge. Without WithLogger, Init leaves an existing Crumbs logger in place
-// and, when it creates a log exporter, forwards that logger or slog.Default.
+// bridge. Attributes already bound on logger stay on its handler and are not
+// copied onto the bridge. Without WithLogger, Init leaves an existing Crumbs
+// logger in place and, when it creates a log exporter, forwards that logger
+// or slog.Default.
 func WithLogger(logger *slog.Logger) Option {
 	return optionFunc(func(cfg *config) {
 		cfg.logger = logger

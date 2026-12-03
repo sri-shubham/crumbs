@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/sri-shubham/crumbs"
+	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -105,42 +106,154 @@ func TestMetricExemplarUsesSpan(t *testing.T) {
 func TestConcurrentMetricRecordingAndProviderSwap(t *testing.T) {
 	first := setupMeter(t)
 	ctx := context.Background()
-	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for n := 0; n < 50; n++ {
-				crumbs.Count(ctx, "orders.created", 1, "status", "success")
-				crumbs.Gauge(ctx, "orders.created", 1)
-			}
-		}()
-	}
-	wg.Wait()
-
 	secondReader := sdkmetric.NewManualReader()
 	second := sdkmetric.NewMeterProvider(sdkmetric.WithReader(secondReader))
-	crumbs.SetMeterProvider(second)
 	t.Cleanup(func() { _ = second.Shutdown(context.Background()) })
+
+	var ready, done sync.WaitGroup
+	release := make(chan struct{})
 	for i := 0; i < 8; i++ {
+		ready.Add(1)
+		done.Add(1)
+		go func() {
+			ready.Done()
+			<-release
+			for n := 0; n < 40; n++ {
+				crumbs.Count(ctx, "orders.created", 1, "status", "success")
+			}
+			done.Done()
+		}()
+	}
+	ready.Wait()
+	close(release)
+	crumbs.SetMeterProvider(second)
+	done.Wait()
+
+	total := counterValue(collectMetrics(t, first), "orders.created") + counterValue(collectMetrics(t, secondReader), "orders.created")
+	if total != 320 {
+		t.Fatalf("recorded = %d, want 320", total)
+	}
+
+	crumbs.Count(ctx, "orders.created", 1, "status", "success")
+	after := metricByName(t, collectMetrics(t, secondReader), "orders.created").Data.(metricdata.Sum[int64])
+	if after.DataPoints[0].Value < 1 {
+		t.Fatal("recording after the swap missed the new provider")
+	}
+}
+
+func counterValue(metrics []metricdata.Metrics, name string) int64 {
+	for _, m := range metrics {
+		if m.Name != name {
+			continue
+		}
+		sum := m.Data.(metricdata.Sum[int64])
+		if len(sum.DataPoints) == 0 {
+			return 0
+		}
+		return sum.DataPoints[0].Value
+	}
+	return 0
+}
+
+func TestGlobalAndExplicitProviderReplacement(t *testing.T) {
+	previous := otel.GetMeterProvider()
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		crumbs.SetMeterProvider(nil)
+	})
+
+	globalReader := sdkmetric.NewManualReader()
+	globalProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(globalReader))
+	t.Cleanup(func() { _ = globalProvider.Shutdown(context.Background()) })
+	otel.SetMeterProvider(globalProvider)
+	crumbs.SetMeterProvider(nil)
+	crumbs.Count(context.Background(), "orders.global", 1)
+
+	explicitReader := sdkmetric.NewManualReader()
+	explicit := sdkmetric.NewMeterProvider(sdkmetric.WithReader(explicitReader))
+	t.Cleanup(func() { _ = explicit.Shutdown(context.Background()) })
+	crumbs.SetMeterProvider(explicit)
+	crumbs.Count(context.Background(), "orders.global", 1)
+
+	nextReader := sdkmetric.NewManualReader()
+	next := sdkmetric.NewMeterProvider(sdkmetric.WithReader(nextReader))
+	t.Cleanup(func() { _ = next.Shutdown(context.Background()) })
+	otel.SetMeterProvider(next)
+	crumbs.SetMeterProvider(nil)
+	crumbs.Count(context.Background(), "orders.global", 1)
+
+	if counterValue(collectMetrics(t, globalReader), "orders.global") != 1 {
+		t.Fatal("global provider missed its recording")
+	}
+	if counterValue(collectMetrics(t, explicitReader), "orders.global") != 1 {
+		t.Fatal("explicit provider missed its recording")
+	}
+	if counterValue(collectMetrics(t, nextReader), "orders.global") != 1 {
+		t.Fatal("replacement global provider missed its recording")
+	}
+}
+
+func TestRepeatedProviderReplacement(t *testing.T) {
+	readerA := sdkmetric.NewManualReader()
+	providerA := sdkmetric.NewMeterProvider(sdkmetric.WithReader(readerA))
+	readerB := sdkmetric.NewManualReader()
+	providerB := sdkmetric.NewMeterProvider(sdkmetric.WithReader(readerB))
+	t.Cleanup(func() {
+		crumbs.SetMeterProvider(nil)
+		_ = providerA.Shutdown(context.Background())
+		_ = providerB.Shutdown(context.Background())
+	})
+
+	ctx := context.Background()
+	for i := 0; i < 4; i++ {
+		crumbs.SetMeterProvider(providerA)
+		crumbs.Count(ctx, "orders.repeat", 1)
+		crumbs.SetMeterProvider(providerB)
+		crumbs.Count(ctx, "orders.repeat", 1)
+	}
+	if counterValue(collectMetrics(t, readerA), "orders.repeat") != 4 {
+		t.Fatal("provider A lost a recording")
+	}
+	if counterValue(collectMetrics(t, readerB), "orders.repeat") != 4 {
+		t.Fatal("provider B lost a recording")
+	}
+}
+
+func TestConcurrentInstrumentCreation(t *testing.T) {
+	reader := setupMeter(t)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for n := 0; n < 25; n++ {
-				crumbs.Count(ctx, "orders.created", 1, "status", "success")
-			}
+			crumbs.Count(ctx, "orders.concurrent", 1)
 		}()
 	}
 	wg.Wait()
+	if counterValue(collectMetrics(t, reader), "orders.concurrent") != 16 {
+		t.Fatal("concurrent instrument creation dropped a recording")
+	}
+}
 
-	before := metricByName(t, collectMetrics(t, first), "orders.created").Data.(metricdata.Sum[int64])
-	if before.DataPoints[0].Value != 400 {
-		t.Fatalf("first provider = %+v", before.DataPoints)
+func TestNonComparableGlobalProviderDoesNotPanic(t *testing.T) {
+	previous := otel.GetMeterProvider()
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		crumbs.SetMeterProvider(nil)
+	})
+	provider := struct {
+		*sdkmetric.MeterProvider
+		labels []string
+	}{
+		MeterProvider: sdkmetric.NewMeterProvider(),
+		labels:        []string{"a"},
 	}
-	after := metricByName(t, collectMetrics(t, secondReader), "orders.created").Data.(metricdata.Sum[int64])
-	if after.DataPoints[0].Value != 200 {
-		t.Fatalf("second provider = %+v", after.DataPoints)
-	}
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	otel.SetMeterProvider(provider)
+	crumbs.SetMeterProvider(nil)
+	crumbs.Count(context.Background(), "orders.global.plain", 1)
+	crumbs.Count(context.Background(), "orders.global.plain", 1)
 }
 
 func TestUncomparableMeterProviderDoesNotPanic(t *testing.T) {

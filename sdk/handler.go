@@ -11,14 +11,6 @@ type fanout struct {
 	handlers []slog.Handler
 }
 
-// bridged is the logger installed when Init owns a log exporter.
-// base is the application handler, kept so a later Init does not wrap the
-// bridge a second time.
-type bridged struct {
-	fanout
-	base slog.Handler
-}
-
 func (f fanout) Enabled(ctx context.Context, level slog.Level) bool {
 	for _, handler := range f.handlers {
 		if handler != nil && handler.Enabled(ctx, level) {

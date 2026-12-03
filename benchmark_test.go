@@ -76,6 +76,24 @@ func BenchmarkCount(b *testing.B) {
 	}
 }
 
+func BenchmarkCountParallelExplicit(b *testing.B) {
+	provider := sdkmetric.NewMeterProvider()
+	crumbs.SetMeterProvider(provider)
+	b.Cleanup(func() {
+		crumbs.SetMeterProvider(nil)
+		_ = provider.Shutdown(context.Background())
+	})
+	ctx := context.Background()
+	crumbs.Count(ctx, "orders.created", 1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			crumbs.Count(ctx, "orders.created", 1)
+		}
+	})
+}
+
 func BenchmarkCountParallel(b *testing.B) {
 	crumbs.SetMeterProvider(nil)
 	ctx := context.Background()

@@ -6,8 +6,8 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
@@ -34,13 +34,20 @@ type cachedInstrument struct {
 // that name and kind are ignored. The first successful definition wins.
 type absent struct{}
 
-// meterGeneration is the instrument cache for one meter provider.
-// Replacing the provider stores a new generation and drops the previous one.
+// meterGeneration is the instrument cache for one meter configuration.
+// The provider field keeps a strong reference to that provider. Replacing the
+// configuration stores a new generation and drops the previous one, so an
+// obsolete provider is retained only while a recording that already selected
+// it is still running.
+//
+// A recording uses the generation it observed. A rotation that has not yet
+// taken the lock re-reads the configuration and must not publish an older one.
 type meterGeneration struct {
-	id    providerIdentity
-	meter metric.Meter
-	mu    sync.Mutex
-	items sync.Map
+	epoch    uint64
+	provider metric.MeterProvider
+	meter    metric.Meter
+	mu       sync.Mutex
+	items    sync.Map
 }
 
 type meterCache struct {
@@ -48,27 +55,11 @@ type meterCache struct {
 	current atomic.Pointer[meterGeneration]
 }
 
-// providerIdentity is the interface header of a MeterProvider.
-// Comparing it does not reflect and does not panic on an uncomparable provider.
-type providerIdentity struct {
-	typ  uintptr
-	data uintptr
-}
-
 var instruments meterCache
 
-func identityOf(p metric.MeterProvider) providerIdentity {
-	if p == nil {
-		return providerIdentity{}
-	}
-	// The two words are the concrete type pointer and the data pointer.
-	type iface struct {
-		typ  uintptr
-		data uintptr
-	}
-	w := (*iface)(unsafe.Pointer(&p)) //nolint:gosec // interface header, compared and not dereferenced
-	return providerIdentity{typ: w.typ, data: w.data}
-}
+// beforeRotate, when set, runs before a cache rotation takes its lock.
+// Tests use it to overlap a provider change with an in-flight rotation.
+var beforeRotate func()
 
 // Count adds value to an integer counter. Only label attributes are recorded:
 // labels already on ctx, plus args. Plain pairs in args are labels. Fields are
@@ -174,11 +165,10 @@ func loadHistogram(name string) (metric.Float64Histogram, bool) {
 }
 
 func (c *meterCache) load(kind instrumentKind, name string) (any, bool) {
-	provider := meterProvider()
-	id := identityOf(provider)
+	s := loadState()
 	gen := c.current.Load()
-	if gen == nil || gen.id != id {
-		gen = c.rotate(provider, id)
+	if gen == nil || !gen.matches(s) {
+		gen = c.rotate()
 	}
 	if cached, ok := gen.items.Load(name); ok {
 		return instrumentFrom(cached.(cachedInstrument), kind)
@@ -186,15 +176,40 @@ func (c *meterCache) load(kind instrumentKind, name string) (any, bool) {
 	return gen.create(kind, name)
 }
 
-func (c *meterCache) rotate(provider metric.MeterProvider, id providerIdentity) *meterGeneration {
+func (g *meterGeneration) matches(s *runtimeState) bool {
+	if g.epoch != s.meterEpoch {
+		return false
+	}
+	if s.meter != nil {
+		return true
+	}
+	return sameGlobalProvider(g.provider, otel.GetMeterProvider())
+}
+
+func (c *meterCache) rotate() *meterGeneration {
+	if beforeRotate != nil {
+		beforeRotate()
+	}
+	return c.finishRotate()
+}
+
+func (c *meterCache) finishRotate() *meterGeneration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if gen := c.current.Load(); gen != nil && gen.id == id {
+	// Re-read after the lock. A caller that observed an older provider must
+	// not publish that generation once a newer configuration is visible.
+	s := loadState()
+	if gen := c.current.Load(); gen != nil && gen.matches(s) {
 		return gen
 	}
+	provider := s.meter
+	if provider == nil {
+		provider = otel.GetMeterProvider()
+	}
 	next := &meterGeneration{
-		id:    id,
-		meter: provider.Meter(instrumentationName),
+		epoch:    s.meterEpoch,
+		provider: provider,
+		meter:    provider.Meter(instrumentationName),
 	}
 	c.current.Store(next)
 	return next
@@ -250,25 +265,27 @@ func createInstrument(meter metric.Meter, kind instrumentKind, name string) (any
 	}
 }
 
-func sameProvider(a, b any) bool {
+// sameGlobalProvider reports whether two global meter providers are the same
+// value. Explicit providers are identified by meterEpoch instead, so this is
+// not used on that path. A non-comparable provider does not panic; it is
+// treated as a different provider and the cache is rebuilt.
+func sameGlobalProvider(a, b metric.MeterProvider) bool {
 	if a == nil || b == nil {
-		return a == nil && b == nil
+		return false
 	}
 	va := reflect.ValueOf(a)
 	vb := reflect.ValueOf(b)
 	if !va.IsValid() || !vb.IsValid() || va.Type() != vb.Type() {
 		return false
 	}
-	switch va.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan, reflect.UnsafePointer:
+	if va.Kind() == reflect.Pointer {
 		if va.IsNil() || vb.IsNil() {
 			return va.IsNil() && vb.IsNil()
 		}
 		return va.Pointer() == vb.Pointer()
-	default:
-		if !va.Comparable() || !vb.Comparable() {
-			return false
-		}
-		return a == b
 	}
+	if !va.Comparable() || !vb.Comparable() {
+		return false
+	}
+	return any(a) == any(b)
 }
