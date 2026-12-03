@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        go-version: [1.22.x, 1.23.x, 1.24.x]
+        go-version: [1.25.x, 1.26.x]
     steps:
     - name: Set up Go
       uses: actions/setup-go@v5
@@ -22,14 +22,16 @@ jobs:
     - name: Check out code
       uses: actions/checkout@v4
 
-    - name: Get dependencies
-      run: go mod download
+    - name: Test
+      run: |
+        GOWORK=off go test -race ./...
+        GOWORK=off go vet ./...
 
-    - name: Vet
-      run: go vet ./...
-
-    - name: Test (race + count=1)
-      run: go test -race -count=1 -v ./...
+    - name: Test SDK module
+      working-directory: sdk
+      run: |
+        GOWORK=off go test -race ./...
+        GOWORK=off go vet ./...
 
   benchmark:
     name: Benchmark
@@ -38,16 +40,15 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: 1.24.x
+        go-version: 1.25.x
 
     - name: Check out code
       uses: actions/checkout@v4
 
-    - name: Get dependencies
-      run: go mod download
-
     - name: Benchmark
-      run: go test -bench=. -benchmem ./...
+      run: |
+        go test -bench=. -benchmem ./...
+        cd sdk && go test -bench=. -benchmem ./...
 
   lint:
     name: Lint
@@ -56,15 +57,51 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: 1.24.x
+        go-version: 1.25.x
 
     - name: Check out code
       uses: actions/checkout@v4
 
     - name: Run golangci-lint
-      uses: golangci/golangci-lint-action@v7
+      uses: golangci/golangci-lint-action@v8
       with:
         version: v2.6.0
+
+    - name: Run golangci-lint on the SDK module
+      uses: golangci/golangci-lint-action@v8
+      with:
+        version: v2.6.0
+        working-directory: sdk
+
+  install:
+    name: Install
+    runs-on: ubuntu-latest
+    steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: 1.25.x
+
+    - name: Install the SDK as an external consumer
+      env:
+        COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        # The default proxy binds a raw commit to the repository root module.
+        # sdk is a nested module, so resolve that commit from the origin directly.
+        GOPROXY: direct
+      run: |
+        tmp=$(mktemp -d)
+        cd "$tmp"
+        go mod init example.com/crumbs-consumer
+        go get "github.com/sri-shubham/crumbs/sdk@${COMMIT_SHA}"
+        cat > main.go <<'EOF'
+        package main
+
+        import _ "github.com/sri-shubham/crumbs/sdk"
+
+        func main() {}
+        EOF
+        go mod tidy
+        go build -o /dev/null .
 
   coverage:
     name: Coverage
@@ -73,21 +110,27 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: 1.24.x
+        go-version: 1.25.x
 
     - name: Check out code
       uses: actions/checkout@v4
 
-    - name: Get dependencies
-      run: go mod download
-      
     - name: Generate coverage report
-      # Exclude examples/* packages: they are demo code with no tests and
-      # would otherwise dilute the headline coverage number.
+      # Examples are demo programs with no tests and would dilute the coverage number.
+      # The two modules are separate profiles concatenated once, so packages are not counted twice.
       run: |
-        PKGS=$(go list ./... | grep -v '/examples')
-        go test -race -covermode=atomic -coverprofile=coverage.out $PKGS
-      
+        if grep -q '^replace ' sdk/go.mod; then
+          echo "sdk/go.mod must not use a replace directive"
+          exit 1
+        fi
+        PKGS=$(GOWORK=off go list ./... | grep -v '/examples')
+        GOWORK=off go test -race -covermode=atomic -coverprofile=coverage.core.out $PKGS
+        (cd sdk && GOWORK=off go test -race -covermode=atomic -coverprofile=coverage.sdk.out ./...)
+        {
+          echo "mode: atomic"
+          grep -h -v '^mode:' coverage.core.out sdk/coverage.sdk.out
+        } > coverage.out
+
     - name: Upload coverage to Coveralls
       uses: coverallsapp/github-action@v2
       with:

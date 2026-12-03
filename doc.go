@@ -1,24 +1,25 @@
-// Package crumbs is a rich-observability error library: it attaches structured
-// key-value pairs ("crumbs") to errors and contexts and propagates them
-// transparently through wrap chains so logs and reports can include the full
-// context of where things went wrong without polluting function signatures.
+// Package crumbs is a context-aware observability layer for Go.
 //
-// # Mental model
+// Collect attributes once on a context.Context and reuse them on errors,
+// logs, metrics, and traces. Crumbs is not a telemetry backend. Logging uses
+// log/slog. Metrics and traces use the OpenTelemetry API and are no-ops until
+// the process installs a provider.
 //
-//   - Crumbs live in two places: a context.Context (via AddCrumb / GetCrumbs)
-//     and any *Error value (carried as an immutable snapshot from creation).
-//   - When you create an *Error (NewError / Errorf / Wrap / WrapError / Wrapf),
-//     all ctx crumbs are snapshotted onto it. Wrapping an existing *Error
-//     re-uses its snapshot rather than re-reading ctx, so duplicates do not
-//     accumulate as the error bubbles up.
-//   - kv pairs supplied to constructors and to (*Error).With follow
-//     last-write-wins semantics keyed on the string key.
-//   - Adapters (e.g. integrations/slog) extract crumbs at log time so error
-//     messages, context fields, and crumb fields all land in one log line.
+//	ctx = crumbs.With(ctx, "order_id", order.ID)
+//	crumbs.Info(ctx, "Creating order")
+//	if err := repo.Save(ctx, order); err != nil {
+//	    return crumbs.Wrap(ctx, err, "saving order")
+//	}
+//	crumbs.Count(ctx, "orders.created", 1)
 //
-// # Concurrency
+// Ordinary key-value pairs are fields: they are recorded on logs, errors, and
+// spans, and they are not metric labels. Use [Label] for a bounded metric
+// dimension.
 //
-// *Error is safe for concurrent reads (Error, Message, Cause, Unwrap,
-// GetCrumbs) and concurrent calls to With. AddCrumb returns a new
-// context.Context and never mutates the input.
+// Attribute values are stored by reference. Do not mutate a map or slice after
+// passing it to Crumbs.
+//
+// The core module does not import an exporter. Use an existing OpenTelemetry
+// setup with [SetLogger], [SetMeterProvider], and [SetTracerProvider], or the
+// optional github.com/sri-shubham/crumbs/sdk module to own an OTLP pipeline.
 package crumbs

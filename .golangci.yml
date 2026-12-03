@@ -24,7 +24,7 @@ linters:
           disabled: false
         - name: var-naming
         - name: unexported-return
-          disabled: true   # constructors deliberately return *Error
+          disabled: true
     gosec:
       excludes:
         - G104   # errcheck already covers unhandled errors
